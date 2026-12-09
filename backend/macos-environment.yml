@@ -1,0 +1,12 @@
+name: ecell-macos
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.11
+  - pip
+  - cmake>=3.28,<4
+  - ninja
+  - boost-cpp=1.84
+  - hdf5=1.14.6
+  - gsl=2.7

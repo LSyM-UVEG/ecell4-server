@@ -1,0 +1,11 @@
+fastapi
+uvicorn
+pydantic
+numpy
+ecell4
+ecell4_base
+pyinstaller
+matplotlib
+h5py==3.15.1
+pywin32; sys_platform == "win32"
+

@@ -1,0 +1,88 @@
+{
+  "units": {
+    "length": "um",
+    "time": "s",
+    "substance": "molecule"
+  },
+  "species": [
+    {
+      "id": "Citosol",
+      "name": "Citosol",
+      "radius": 0.04,
+      "D": 0.2,
+      "location": "Filamento",
+      "dimension": 3
+    },
+    {
+      "id": "Membrana",
+      "name": "Membrana",
+      "radius": 0.04,
+      "D": 0.2,
+      "location": "Filamento",
+      "dimension": 2
+    }
+  ],
+  "reactions": [],
+  "initial_conditions": [
+    {
+      "species_id": "Citosol",
+      "amount": 150,
+      "location": "Filamento"
+    },
+    {
+      "species_id": "Membrana",
+      "amount": 100,
+      "location": "Filamento"
+    }
+  ],
+  "structure_sites": [],
+  "structures": [
+    {
+      "id": "filamento",
+      "name": "Filamento",
+      "dimension": 3,
+      "region_mode": "independent",
+      "parent_name": null,
+      "shape": {
+        "type": "CurvedFilament",
+        "params": {
+          "radius": 0.3,
+          "length": 4,
+          "thickness": 0.6,
+          "curvature": 0.6,
+          "center": [
+            2.5,
+            2,
+            1
+          ]
+        }
+      }
+    }
+  ],
+  "simulation": {
+    "solver": "spatiocyte",
+    "voxel_radius": 0.04,
+    "center_on_lattice": true,
+    "edge_lengths": [
+      5,
+      4,
+      2
+    ],
+    "duration": 2,
+    "volume": 1,
+    "repeat_count": 1,
+    "snapshot_interval": 0.1,
+    "save_random_state": false,
+    "checkpoints_enabled": false,
+    "checkpoint_interval": 60,
+    "checkpoint_clock": "wall",
+    "random_seed": 42
+  },
+  "initial_state": null,
+  "observers": [
+    {
+      "type": "FixedIntervalNumberObserver",
+      "interval": 0.05
+    }
+  ]
+}

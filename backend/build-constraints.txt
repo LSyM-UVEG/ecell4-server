@@ -1,0 +1,5 @@
+# Native engine versions shared by Windows, Linux and macOS builds.
+ecell4==1.2.5
+ecell4_base==2.1.2
+# All build scripts replace this upstream wheel with the locally compiled
+# 2.1.2+lsym.2 dependency. PEP 440's ==2.1.2 also accepts that local version.
