@@ -220,9 +220,15 @@ def main():
     elif sys.platform == "darwin":
         # Bundle GSL/HDF5/BLAS and rewrite their install names before PyInstaller.
         # The executable must not depend on the build host's conda/Homebrew tree.
-        subprocess.run([str(Path(sys.executable).parent / "delocate-wheel"),
+        repair_env = dict(env)
+        if args.prefix:
+            # Conda libraries use @rpath install names. Give delocate their
+            # build-time location, including transitive dependencies.
+            repair_env["DYLD_LIBRARY_PATH"] = str(prefix / "lib")
+        # Invoke Python directly: a shell entry point can strip DYLD_* on macOS.
+        subprocess.run([sys.executable, "-m", "delocate.cmd.delocate_wheel",
                         "--require-archs", machine, "-w", str(output), str(package)],
-                       env=env, check=True)
+                       env=repair_env, check=True)
         repaired = list(output.glob(f"ecell4_base-{VERSION}-*.whl"))
         if len(repaired) != 1:
             raise RuntimeError(f"Expected one repaired macOS wheel, found {repaired}")
