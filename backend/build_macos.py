@@ -65,7 +65,7 @@ def build(args):
     command.extend(["--add-data", f"{folder / 'engine-built-at.txt'}:.", "backend/server.py"])
     run("pyinstaller", command)
     binary = folder / "dist" / name
-    run("architecture", ["lipo", "-verify_arch", arch, binary])
+    run("architecture", ["lipo", binary, "-verify_arch", arch])
     run("codesign", ["codesign", "--verify", "--strict", "--verbose=2", binary])
     for check in CHECKS:
         run(check, [python, "-u", f"backend/tests/{check}.py", binary])
