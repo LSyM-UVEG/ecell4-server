@@ -1,7 +1,7 @@
 """Validate the numeric contract before passing values to the native solvers."""
 import math
 import re
-from spatial_geometry import SURFACE_TYPES, validate_geometry, voxel_radius
+from spatial_geometry import SURFACE_TYPES, FILAMENT_TYPES, validate_geometry, voxel_radius
 from rng_state import validate_rng_state
 
 UNITS = {"length": "um", "time": "s", "substance": "molecule"}
@@ -145,14 +145,14 @@ def validate_request(raw):
             seen.add(parent)
             parent = by_name[parent].get("parent_name")
         shape = structure.get("shape", {})
-        if shape.get("type") not in ("Sphere", "Rod", "Box", "PlanarSurface", "TriangleMesh", "SphericalSurface", "Cylinder", "CylindricalSurface", "CurvedFilament"):
+        if shape.get("type") not in ("Sphere", "Rod", "Box", "PlanarSurface", "TriangleMesh", "SphericalSurface", "Cylinder", "CylindricalSurface", "CurvedFilament", "FilamentPath"):
             raise ValueError("Unsupported structure shape")
-        if shape.get("type") == "CurvedFilament":
+        if shape.get("type") in FILAMENT_TYPES:
             if solver != "spatiocyte":
                 raise ValueError("Curved filaments require Spatiocyte")
             if structure.get("parent_name") and structure.get("region_mode") != "independent":
                 raise ValueError("A curved filament must be an independent cell compartment")
-        if structure.get("parent_name") and by_name[structure["parent_name"]]["shape"]["type"] == "CurvedFilament" and structure.get("region_mode") != "independent" and shape.get("type") not in SURFACE_TYPES:
+        if structure.get("parent_name") and by_name[structure["parent_name"]]["shape"]["type"] in FILAMENT_TYPES and structure.get("region_mode") != "independent" and shape.get("type") not in SURFACE_TYPES:
             raise ValueError("Shapes inside a curved filament must be independent compartments")
         params = shape.get("params", {})
         validate_geometry(structure)

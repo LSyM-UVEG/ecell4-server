@@ -4,7 +4,7 @@ import re
 import copy
 import secrets
 from pathlib import Path
-from spatial_geometry import voxel_radius, SURFACE_TYPES, SURFACE_SOURCE, PLACEMENT_SOURCE, CURVED_SOURCE
+from spatial_geometry import voxel_radius, SURFACE_TYPES, SURFACE_SOURCE, PLACEMENT_SOURCE, CURVED_SOURCE, PATH_SOURCE, FILAMENT_TYPES
 from validation import validate_request, UNITS
 from rng_state import script_source as rng_script_source
 from checkpoints import script_source as checkpoint_script_source, snapshot_schedule, sampling_source
@@ -91,9 +91,12 @@ class ECell4Parser:
                 "parentName": self._safeName(s.get("parent_name")),
             }
 
-            parsed["separate"] = s.get("region_mode") == "independent" or shapeType in SURFACE_TYPES or shapeType == "CurvedFilament"
+            parsed["separate"] = s.get("region_mode") == "independent" or shapeType in SURFACE_TYPES or shapeType in FILAMENT_TYPES
             if shapeType == "CurvedFilament":
                 parsed.update(length=params["length"], thickness=params["thickness"], curvature=params["curvature"],
+                              rotation=params.get("rotation", [[1,0,0],[0,1,0],[0,0,1]]))
+            if shapeType == "FilamentPath":
+                parsed.update(thickness=params["thickness"], segments=params["segments"],
                               rotation=params.get("rotation", [[1,0,0],[0,1,0],[0,0,1]]))
             if shapeType == "Box":
                 parsed["size"] = params["size"]
@@ -201,8 +204,10 @@ class ECell4Parser:
         ]
         if any(s["type"] in SURFACE_TYPES for s in self.structures):
             parts.append(SURFACE_SOURCE)
-        if any(s["type"] == "CurvedFilament" for s in self.structures):
+        if any(s["type"] in FILAMENT_TYPES for s in self.structures):
             parts.append(CURVED_SOURCE)
+        if any(s["type"] == "FilamentPath" for s in self.structures):
+            parts.append(PATH_SOURCE)
         if any(ic.get("location") != self._getEffectiveLocation(ic.get("location")) for ic in self.initialConditions):
             parts.append(PLACEMENT_SOURCE)
         if live_file:
@@ -363,7 +368,9 @@ class ECell4Parser:
 
             if s["type"] == "Sphere":
                 lines.append(f'{v} = Sphere(world_point({c!r}), {s["radius"]})')
-            elif s["type"] == "CurvedFilament":
+            elif s["type"] == "FilamentPath":
+                lines.append(f'{v} = FilamentPathGeometry(world_point({c!r}), {s["thickness"]}, {s["segments"]!r}, {s["rotation"]!r})')
+            elif s["type"] in FILAMENT_TYPES:
                 lines.append(f'{v} = CurvedFilamentGeometry(world_point({c!r}), {s["length"]}, {s["thickness"]}, {s["curvature"]}, {s["rotation"]!r})')
             elif s["type"] == "Rod":
                 center = f'world_point({c!r})'
@@ -411,7 +418,7 @@ class ECell4Parser:
                 lines.append(f"add_triangle_surface(world, {name!r}, {parent!r}, [[list(world_point(p)) for p in face] for face in {s['triangles']!r}], {r})")
                 continue
             current = shapes[name]
-            if s["type"] == "CurvedFilament":
+            if s["type"] in FILAMENT_TYPES:
                 lines.append(f'{current}.add_to_world(world, {name!r}, {parent!r}, {r})')
                 continue
             lines.append(f'world.add_structure(Species("{name}", {r}, {r}, "{parent}", 3), {current})')
@@ -911,7 +918,7 @@ class ECell4Parser:
         return None
 
     def _getSurfaceStructures(self):
-        surfaces = {s["name"] for s in self.structures if s["type"] == "CurvedFilament"}
+        surfaces = {s["name"] for s in self.structures if s["type"] in FILAMENT_TYPES}
         for sp in self.species + self.structureSites:
             if sp.get("dimension") == 2 and sp.get("location"):
                 eff = self._getEffectiveLocation(sp["location"])

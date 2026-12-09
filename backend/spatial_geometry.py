@@ -3,6 +3,7 @@ import math
 
 
 SURFACE_TYPES = {"PlanarSurface", "TriangleMesh"}
+FILAMENT_TYPES = {"CurvedFilament", "FilamentPath"}
 
 
 def voxel_radius(raw):
@@ -25,6 +26,20 @@ def vector(value, label, positive=False):
 def validate_geometry(structure):
     shape = structure["shape"]
     kind, params = shape["type"], shape.get("params", {})
+    if kind == "FilamentPath":
+        thickness, segments = params.get("thickness"), params.get("segments")
+        finite = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+        if not finite(thickness) or thickness <= 0:
+            raise ValueError("Filament diameter must be positive and finite")
+        if not isinstance(segments, list) or not 1 <= len(segments) <= 16:
+            raise ValueError("Filament path needs 1 to 16 segments")
+        for segment in segments:
+            if not isinstance(segment, dict) or not all(finite(segment.get(k)) for k in ("length", "curvature")) or segment["length"] <= 0:
+                raise ValueError("Each filament segment needs positive length and finite curvature")
+            if abs(segment["curvature"]) * thickness / 2 >= 1:
+                raise ValueError("Each curvature radius must exceed half the diameter")
+        if not math.isfinite(sum(s["length"] for s in segments)) or sum(abs(s["length"] * s["curvature"]) for s in segments) > math.pi + 1e-12:
+            raise ValueError("The sum of absolute filament bends must not exceed 180 degrees")
     if kind == "CurvedFilament":
         length, thickness, curvature = (params.get(k) for k in ("length", "thickness", "curvature"))
         if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in (length, thickness, curvature)):
@@ -189,4 +204,56 @@ class CurvedFilamentGeometry:
         if not 0 < membrane_count < len(voxels):
             raise ValueError(f"{name}: voxel size leaves no cytoplasm or membrane")
         return len(voxels), membrane_count
+'''
+
+# Piecewise constant curvature, C1 joins, a single solid and two external caps.
+# Internal segment ends are used only for the distance calculation. Membership
+# and membrane sites are classified against the complete union, never per piece.
+PATH_SOURCE = '''
+def filament_path_frame(segments, distance):
+    import math
+    point, angle = np.zeros(3), 0.0
+    remaining = max(0.0, min(sum(s["length"] for s in segments), distance))
+    for segment in segments:
+        step, k = min(remaining, segment["length"]), segment["curvature"]
+        x = step if k == 0 else math.sin(k*step)/k
+        y = 0 if k == 0 else 2*math.sin(k*step/2)**2/k
+        point += [math.cos(angle)*x-math.sin(angle)*y, math.sin(angle)*x+math.cos(angle)*y, 0]
+        angle += k*step
+        remaining -= step
+        if remaining <= 0:
+            break
+    return point, angle
+
+class FilamentPathGeometry(CurvedFilamentGeometry):
+    def __init__(self, center, thickness, segments, rotation):
+        import itertools, math
+        self.center = np.asarray(tuple(center), dtype=float)
+        self.rotation = np.asarray(rotation, dtype=float)
+        self.radius = thickness/2
+        self.span = sum(s["length"] for s in segments)
+        self.segments = segments
+        offset, _ = filament_path_frame(segments, self.span/2)
+        self.parts, extrema = [], []
+        distance = 0.0
+        for segment in segments:
+            length, k = segment["length"], segment["curvature"]
+            point, angle = filament_path_frame(segments, distance + length/2)
+            turn = np.array([[math.cos(angle),-math.sin(angle),0],[math.sin(angle),math.cos(angle),0],[0,0,1]])
+            self.parts.append(CurvedFilamentGeometry(self.rotation @ (point-offset) + self.center,
+                length+thickness, thickness, k, self.rotation @ turn))
+            candidates = [distance, distance+length]
+            _, a0 = filament_path_frame(segments, distance)
+            if k:
+                a1 = a0+k*length
+                for q in range(math.ceil(min(a0,a1)/(math.pi/2)), math.floor(max(a0,a1)/(math.pi/2))+1):
+                    candidates.append(distance+(q*math.pi/2-a0)/k)
+            extrema.extend(filament_path_frame(segments, s)[0]-offset for s in candidates)
+            distance += length
+        low, high = np.min(extrema,axis=0)-self.radius, np.max(extrema,axis=0)+self.radius
+        corners = np.asarray(list(itertools.product(*zip(low,high)))) @ self.rotation.T + self.center
+        self.low, self.high = corners.min(axis=0), corners.max(axis=0)
+
+    def distances(self, points):
+        return np.minimum.reduce([part.distances(points) for part in self.parts])
 '''

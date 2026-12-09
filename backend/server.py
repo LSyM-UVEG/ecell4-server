@@ -298,9 +298,9 @@ def health():
 @app.get("/version")
 def engine_version():
     return {
-        "release": "20261209-world-sampling",
+        "release": "20261209-filament-path",
         "built_at": ENGINE_BUILT_AT,
-        "capabilities": ["progress-stream", "initial-frame", "units-v1", "frame-time-continuation", "rng-state-v1", "checkpoints-v1", "exact-checkpoints-v1", "live-results-v1", "spatial-regions-v1", "world-sampling-v1", "structure-sites-v1", "curved-filament-v1"],
+        "capabilities": ["progress-stream", "initial-frame", "units-v1", "frame-time-continuation", "rng-state-v1", "checkpoints-v1", "exact-checkpoints-v1", "live-results-v1", "spatial-regions-v1", "world-sampling-v1", "structure-sites-v1", "curved-filament-v1", "filament-path-v1"],
         "ecell4": version("ecell4"),
         "ecell4_base": version("ecell4_base"),
         "h5py": version("h5py"),
