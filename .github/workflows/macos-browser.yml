@@ -1,0 +1,67 @@
+name: macOS browser connection
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/macos-browser.yml'
+      - 'scripts/verify_engine_browser.cjs'
+
+permissions:
+  contents: read
+
+jobs:
+  browser:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x86_64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'macos-15' || 'macos-15-intel' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Check published editor with the published native engine
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          export ECELL_WORKSPACE="$PWD/.build/browser-smoke"
+          export ECELL_DATA_DIR="$ECELL_WORKSPACE/data"
+          export ECELL_REPORT_DIR="$ECELL_WORKSPACE"
+          export TEMP="$ECELL_WORKSPACE/tmp" TMP="$ECELL_WORKSPACE/tmp" TMPDIR="$ECELL_WORKSPACE/tmp"
+          export npm_config_cache="$ECELL_WORKSPACE/npm-cache"
+          mkdir -p "$TEMP"
+          cp scripts/verify_engine_browser.cjs "$ECELL_WORKSPACE/verify.cjs"
+          npm install --prefix "$ECELL_WORKSPACE" --no-audit --no-fund --ignore-scripts playwright@1.65.2
+          engine="E-Cell4-Engine-macos-$ARCH"
+          curl --fail --location --max-time 120 "https://lsymserver.uv.es/lsym/ecell/$engine" -o "$ECELL_WORKSPACE/$engine"
+          if [ "$ARCH" = arm64 ]; then
+            expected=a35ff9d4dc2b157c04614a9aba11a69a06e157c63a2a3d5de0208a02497ebaa0
+          else
+            expected=4aa79ea11d8aa73a405a7468818a41b4972cc5d9911fdb0bbe68e7c736ae641a
+          fi
+          echo "$expected  $ECELL_WORKSPACE/$engine" | shasum -a 256 --check
+          chmod +x "$ECELL_WORKSPACE/$engine"
+          "$ECELL_WORKSPACE/$engine" --host 127.0.0.1 --port 0 > "$ECELL_WORKSPACE/engine.log" 2>&1 &
+          engine_pid=$!
+          trap 'kill "$engine_pid" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 60); do
+            address=$(sed -n 's/^Starting E-Cell4 simulator on //p' "$ECELL_WORKSPACE/engine.log" | head -1)
+            if [ -n "$address" ] && curl --silent --fail "$address/version" -o "$ECELL_WORKSPACE/engine-version.json"; then break; fi
+            sleep 1
+          done
+          export ECELL_ENGINE_URL="$address"
+          export ECELL_EXPECTED_EDITOR_VERSION=2026.12.10-222809
+          node "$ECELL_WORKSPACE/verify.cjs"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos-${{ matrix.arch }}-browser
+          include-hidden-files: true
+          path: |
+            .build/browser-smoke/verification-public.json
+            .build/browser-smoke/engine-version.json
+            .build/browser-smoke/engine.log
