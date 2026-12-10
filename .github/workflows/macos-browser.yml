@@ -36,6 +36,11 @@ jobs:
           mkdir -p "$TEMP"
           cp scripts/verify_engine_browser.cjs "$ECELL_WORKSPACE/verify.cjs"
           npm install --prefix "$ECELL_WORKSPACE" --no-audit --no-fund --ignore-scripts playwright@1.65.2
+          if [ "$ARCH" = arm64 ]; then chrome_platform=mac-arm64; else chrome_platform=mac-x64; fi
+          curl --fail --location --max-time 180 "https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.107/$chrome_platform/chrome-$chrome_platform.zip" -o "$ECELL_WORKSPACE/chrome.zip"
+          unzip -q "$ECELL_WORKSPACE/chrome.zip" -d "$ECELL_WORKSPACE/chrome"
+          export CHROME_PATH="$ECELL_WORKSPACE/chrome/chrome-$chrome_platform/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
+          export ECELL_EXPECTED_CHROME_MAJOR=158
           engine="E-Cell4-Engine-macos-$ARCH"
           curl --fail --location --max-time 120 "https://lsymserver.uv.es/lsym/ecell/$engine" -o "$ECELL_WORKSPACE/$engine"
           if [ "$ARCH" = arm64 ]; then
@@ -54,7 +59,7 @@ jobs:
             sleep 1
           done
           export ECELL_ENGINE_URL="$address"
-          export ECELL_EXPECTED_EDITOR_VERSION=2026.12.10-222809
+          export ECELL_EXPECTED_EDITOR_VERSION=2026.12.10-223145
           node "$ECELL_WORKSPACE/verify.cjs"
       - uses: actions/upload-artifact@v4
         if: always()

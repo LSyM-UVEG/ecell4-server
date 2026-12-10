@@ -33,6 +33,7 @@ const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   return page.locator('.engine-connection-check [role=status]').innerText();
  }
  try {
+  if(process.env.ECELL_EXPECTED_CHROME_MAJOR) assert.equal(report.browser.split('.')[0],process.env.ECELL_EXPECTED_CHROME_MAJOR);
   {
    const {context,page,permission}=await contextWithPermission('denied');
    let requests=0;page.on('request',r=>{if(/https?:\/\/(localhost|127\.|\[::1\])/.test(r.url()))requests++;});
