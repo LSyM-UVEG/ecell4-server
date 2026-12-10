@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "ecell4_base": {
+    "repository": "https://github.com/ecell/ecell4_base",
+    "reference": "PyPI ecell4_base 2.1.2 source distribution",
+    "url": "https://files.pythonhosted.org/packages/c3/56/612e1b6f801474114150631cb9eb03ddc5185b880b5e3008f0e15e2c2b7c/ecell4_base-2.1.2.tar.gz",
+    "sha256": "77b50c77c28d3682dc89e6d0bddec1c8f1ee7bef315d1fbb4510ce2f2c259aff"
+  },
+  "greens_functions": {
+    "repository": "https://github.com/ecell/greens_functions",
+    "reference": "8bfd401905861002677aaa882c5db91635c8bf7d",
+    "url": "https://codeload.github.com/ecell/greens_functions/tar.gz/8bfd401905861002677aaa882c5db91635c8bf7d",
+    "sha256": "9d913619bee6f5a59828313bde12197526598262597f59deba052a50244a936f"
+  }
+}

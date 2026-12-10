@@ -4,98 +4,28 @@ on:
   workflow_dispatch:
   push:
     paths:
-      - 'backend/**'
+      - 'projects/server/**'
+      - 'projects/engine/**'
       - 'build_macos_exe.sh'
       - '.github/workflows/macos-engines.yml'
+      - '.github/workflows/macos-engine-architecture.yml'
   pull_request:
     paths:
-      - 'backend/**'
+      - 'projects/server/**'
+      - 'projects/engine/**'
       - 'build_macos_exe.sh'
       - '.github/workflows/macos-engines.yml'
+      - '.github/workflows/macos-engine-architecture.yml'
 
 permissions:
   contents: read
 
 jobs:
-  build:
+  macos:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: macos-15
-            arch: arm64
-          - runner: macos-15-intel
-            arch: x86_64
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
-    defaults:
-      run:
-        shell: bash -el {0}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: conda-incubator/setup-miniconda@v3
-        with:
-          miniforge-version: latest
-          activate-environment: ecell-macos
-          environment-file: backend/macos-environment.yml
-          auto-activate-base: false
-      - name: Compile and test packaged engine
-        env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
-        run: |
-          test "$(python -c 'import platform; print(platform.machine())')" = "$EXPECTED_ARCH"
-          bash build_macos_exe.sh
-      - name: Upload executable and build report
-        uses: actions/upload-artifact@v4
-        with:
-          name: macos-${{ matrix.arch }}-build
-          include-hidden-files: true
-          path: .build/macos-${{ matrix.arch }}/E-Cell4-Engine-macos-*.tar.gz
-          if-no-files-found: error
-      - name: Upload diagnostics even on failure
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: macos-${{ matrix.arch }}-logs
-          include-hidden-files: true
-          path: |
-            .build/macos-${{ matrix.arch }}/*.log
-            .build/macos-${{ matrix.arch }}/native/provenance.json
-
-  clean-machine:
-    needs: build
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-15
-            arch: arm64
-          - runner: macos-15-intel
-            arch: x86_64
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - uses: actions/download-artifact@v4
-        with:
-          name: macos-${{ matrix.arch }}-build
-          path: downloaded
-      - name: Test without the build environment
-        run: |
-          mkdir unpacked
-          tar -xzf downloaded/E-Cell4-Engine-macos-*.tar.gz -C unpacked
-          python -u backend/tests/verify_macos_clean.py unpacked
-      - name: Upload verified release candidate
-        uses: actions/upload-artifact@v4
-        with:
-          name: macos-${{ matrix.arch }}
-          path: unpacked/E-Cell4-Engine-macos-*.tar.gz
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: macos-${{ matrix.arch }}-clean-machine
-          path: unpacked/clean-*.log
+        arch: [arm64, x86_64]
+    uses: ./.github/workflows/macos-engine-architecture.yml
+    with:
+      arch: ${{ matrix.arch }}

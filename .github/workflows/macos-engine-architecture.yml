@@ -1,0 +1,79 @@
+name: macOS architecture
+
+on:
+  workflow_call:
+    inputs:
+      arch:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ${{ inputs.arch == 'arm64' && 'macos-15' || 'macos-15-intel' }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          miniforge-version: latest
+          activate-environment: ecell-macos
+          environment-file: projects/server/macos-environment.yml
+          auto-activate-base: false
+      - name: Compile and test packaged engine
+        env:
+          EXPECTED_ARCH: ${{ inputs.arch }}
+        run: |
+          test "$(python -c 'import platform; print(platform.machine())')" = "$EXPECTED_ARCH"
+          bash build_macos_exe.sh
+      - name: Upload executable and build report
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ inputs.arch }}-build
+          include-hidden-files: true
+          path: .build/macos-${{ inputs.arch }}/E-Cell4-Engine-macos-*.tar.gz
+          if-no-files-found: error
+      - name: Upload diagnostics even on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ inputs.arch }}-logs
+          include-hidden-files: true
+          path: |
+            .build/macos-${{ inputs.arch }}/*.log
+            .build/macos-${{ inputs.arch }}/native/provenance.json
+
+  clean-machine:
+    needs: build
+    runs-on: ${{ inputs.arch == 'arm64' && 'macos-15' || 'macos-15-intel' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-${{ inputs.arch }}-build
+          path: downloaded
+      - name: Test without the build environment
+        run: |
+          mkdir unpacked
+          tar -xzf downloaded/E-Cell4-Engine-macos-*.tar.gz -C unpacked
+          python -u projects/server/tests/verify_macos_clean.py unpacked
+      - name: Upload verified release candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ inputs.arch }}
+          path: unpacked/E-Cell4-Engine-macos-*.tar.gz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos-${{ inputs.arch }}-clean-machine
+          path: unpacked/clean-*.log

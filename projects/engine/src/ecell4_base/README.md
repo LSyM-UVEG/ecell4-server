@@ -1,0 +1,16 @@
+E-Cell System version 4
+=======================
+
+| Theme | Status |
+| ------------- | ------------- |
+| Conda package for Windows, Mac and Linux | [![Conda Version](https://img.shields.io/conda/vn/conda-forge/ecell4_base.svg)](https://github.com/conda-forge/ecell4_base-feedstock) |
+| PyPI (wheel) package for Linux | [![PyPI](https://img.shields.io/pypi/v/ecell4_base.svg)](https://pypi.python.org/pypi/ecell4_base) |
+
+[![Documentation Status](https://readthedocs.org/projects/ecell4/badge/?version=latest)](http://ecell4.readthedocs.org/en/latest/?badge=latest)
+
+What is E-Cell System?
+----------------------
+
+E-Cell System is a software platform for modeling, simulation and analysis of complex, heterogeneous and multi-scale systems like a cell.
+
+See https://ecell4.e-cell.org/
