@@ -14,6 +14,7 @@ import time
 import traceback
 import json
 import tempfile
+from saved_results import save_results, delete_results, StorageConflict
 import subprocess
 import os
 import sys
@@ -115,6 +116,7 @@ class SimulationResponse(BaseModel):
     rng_capture_seconds: float = 0
     checkpoint: dict[str, Any] | None = None
     resumed_from_checkpoint: str | None = None
+    saved_data: dict[str, Any] | None = None
 
 
 def validated_parser(request):
@@ -250,7 +252,6 @@ async def simulation_events(parser, connection, resume_checkpoint=None, reserved
                             except subprocess.TimeoutExpired:
                                 process.kill()
                                 await asyncio.to_thread(process.wait)
-        yield {"type": "result", "result": result}
     except asyncio.CancelledError:
         outcome = "cancelled"
         raise
@@ -268,6 +269,33 @@ async def simulation_events(parser, connection, resume_checkpoint=None, reserved
             finally:
                 if new_job_lock:
                     new_job_lock.close()
+
+    if outcome == "completed":
+        try:
+            # Resume's dependency owns its lock until the response ends; release
+            # it after the worker finishes, before taking the storage snapshot.
+            if reserved_job:
+                reserved_job[1].close()
+            result["saved_data"] = await asyncio.to_thread(save_results, result, parser.raw, checkpoint_directory)
+        except (OSError, ValueError) as error:
+            result["saved_data"] = {"error": f"The simulation completed, but its files could not be saved: {error}"}
+        yield {"type": "result", "result": result}
+
+
+@app.delete("/saved_results/{run_id}")
+async def remove_saved_results(run_id: str, connection: Request):
+    try:
+        return await asyncio.to_thread(delete_results, run_id, connection.headers.get("X-Ecell-Storage-Token"))
+    except FileNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except PermissionError as error:
+        raise HTTPException(status_code=403, detail=str(error)) from error
+    except StorageConflict as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except OSError as error:
+        raise HTTPException(status_code=500, detail=f"Could not remove all saved files: {error}") from error
 
 
 @app.post("/simulate", response_model=SimulationResponse)
@@ -298,9 +326,9 @@ def health():
 @app.get("/version")
 def engine_version():
     return {
-        "release": "20261209-filament-path",
+        "release": "20261209-saved-results",
         "built_at": ENGINE_BUILT_AT,
-        "capabilities": ["progress-stream", "initial-frame", "units-v1", "frame-time-continuation", "rng-state-v1", "checkpoints-v1", "exact-checkpoints-v1", "live-results-v1", "spatial-regions-v1", "world-sampling-v1", "structure-sites-v1", "curved-filament-v1", "filament-path-v1"],
+        "capabilities": ["progress-stream", "initial-frame", "units-v1", "frame-time-continuation", "rng-state-v1", "checkpoints-v1", "exact-checkpoints-v1", "live-results-v1", "spatial-regions-v1", "world-sampling-v1", "structure-sites-v1", "curved-filament-v1", "filament-path-v1", "saved-results-v1"],
         "ecell4": version("ecell4"),
         "ecell4_base": version("ecell4_base"),
         "h5py": version("h5py"),

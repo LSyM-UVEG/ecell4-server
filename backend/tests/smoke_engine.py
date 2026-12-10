@@ -45,7 +45,7 @@ def request(url, path, payload=None, timeout=120):
 @contextlib.contextmanager
 def running_engine(binary, args, folder, name):
     log_path = folder / f"{name}.log"
-    env = dict(os.environ, MPLBACKEND="Agg", PYTHONUTF8="1")
+    env = dict(os.environ, MPLBACKEND="Agg", PYTHONUTF8="1", ECELL_RESULTS_DIR=str(folder / "saved-results"))
     options = {"start_new_session": True} if os.name != "nt" else {"creationflags": subprocess.CREATE_NO_WINDOW}
     job = None
     with log_path.open("wb") as log:

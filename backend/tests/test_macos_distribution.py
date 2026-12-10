@@ -22,15 +22,25 @@ class DistributionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)
             artifacts = {}
+            sources = {'server.py': 'source-hash'}
+            versions = {'ecell4_base': '2.1.2+lsym.2'}
             for key, name in ARTIFACTS.items():
                 (folder / name).write_bytes(key.encode())
                 artifacts[key] = dict(filename=name, size=len(key), sha256=hashlib.sha256(key.encode()).hexdigest())
+                if key.startswith('macos-'):
+                    artifacts[key].update(runtime_source_sha256=sources, versions=versions)
             manifest = folder / 'engine-release.json'
-            manifest.write_text(json.dumps({'artifacts': artifacts}))
+            release = {'artifacts': artifacts, 'runtime_source_sha256': sources, 'versions': versions}
+            manifest.write_text(json.dumps(release))
             self.assertEqual(list(release_files(folder))[-1], 'engine-release.json')
             self.assertEqual(len(release_files(folder)), 5)
+            artifacts['macos-arm64']['runtime_source_sha256'] = {'server.py': 'older-release'}
+            manifest.write_text(json.dumps(release))
+            with self.assertRaisesRegex(RuntimeError, 'runtime sources differ'):
+                release_files(folder)
+            artifacts['macos-arm64']['runtime_source_sha256'] = sources
             artifacts.pop('macos-arm64'); artifacts.pop('macos-x86_64')
-            manifest.write_text(json.dumps({'artifacts': artifacts}))
+            manifest.write_text(json.dumps(release))
             self.assertEqual(len(release_files(folder)), 3)
             (folder / ARTIFACTS['linux']).write_bytes(b'changed')
             with self.assertRaises(RuntimeError):
@@ -59,6 +69,29 @@ class DistributionTests(unittest.TestCase):
             clean_path = folder / 'clean-verification.json'
             clean_path.write_text(json.dumps(clean))
             self.assertEqual(importer.validate(folder, manifest)[0], 'macos-arm64')
+            clean_path.unlink()
+            with self.assertRaises(FileNotFoundError):
+                importer.validate(folder, manifest)
+            reason = 'User requested publication; GitHub clean-machine jobs blocked before starting by billing'
+            pending_args = {'pending_clean_machine_reason': reason}
+            pending_artifact = importer.validate(folder, manifest, **pending_args)[2]
+            self.assertEqual(pending_artifact['validation']['clean_machine'],
+                             {'status': 'pending', 'reason': reason, 'checks': []})
+            stale = copy.deepcopy(manifest); stale['runtime_source_sha256']['server.py'] = 'older-release'
+            with self.assertRaisesRegex(ValueError, 'source differs'):
+                importer.validate(folder, stale, **pending_args)
+            failed = {**clean, 'status': 'failed'}
+            clean_path.write_text(json.dumps(failed))
+            with self.assertRaisesRegex(ValueError, 'successful clean-machine'):
+                importer.validate(folder, manifest, **pending_args)
+            clean_path.write_text(json.dumps(clean))
+            path_release = copy.deepcopy(manifest)
+            path_release['capabilities'] = ['filament-path-v1']
+            with self.assertRaisesRegex(ValueError, 'Incomplete build checks'):
+                importer.validate(folder, path_release)
+            report['checks'].append('verify_path_http')
+            (folder / 'report.json').write_text(json.dumps(report))
+            self.assertEqual(importer.validate(folder, path_release)[0], 'macos-arm64')
             wrong = copy.deepcopy(manifest); wrong['runtime_source_sha256']['server.py'] = 'different'
             with self.assertRaisesRegex(ValueError, 'source differs'):
                 importer.validate(folder, wrong)

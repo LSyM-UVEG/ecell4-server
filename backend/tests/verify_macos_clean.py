@@ -14,7 +14,7 @@ def main(folder):
     report = json.loads((folder / "report.json").read_text())
     binary = folder / report["filename"]
     subprocess.run(["codesign", "--verify", "--strict", "--verbose=2", str(binary)], check=True)
-    checks = ["smoke_engine", "verify_workflow_http"]
+    checks = ["smoke_engine", "verify_workflow_http", "verify_saved_results_http"]
     for check in checks:
         log_path = folder / f"clean-{check}.log"
         with log_path.open("wb") as log:

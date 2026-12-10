@@ -63,8 +63,11 @@ libraries naturally have different hashes.
 The macOS build also uses this dependency, with native Intel and Apple Silicon
 hosts, Python 3.11 and the pinned conda dependencies in `../macos-environment.yml`.
 It sets the target architecture and minimum OS explicitly and uses delocate to
-bundle native libraries before PyInstaller. See `../../docs/macos.md` for CI
-and the pending macOS validation. The Windows/Linux native code is unchanged.
+bundle native libraries before PyInstaller. Both native builds and packaged
+functional checks passed in [GitHub Actions](https://github.com/rmtnez/ECELL4/actions/runs/48315590793).
+Final clean-machine verification for the current release is blocked by GitHub
+account billing. See `../../docs/macos.md` for status and retry instructions.
+The Windows/Linux native code is unchanged.
 
 `GET /version` identifies the engine release and the native patch. The packaged
 smoke test rejects the unpatched upstream library.

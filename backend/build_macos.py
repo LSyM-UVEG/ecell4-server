@@ -13,7 +13,8 @@ import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECKS = ("smoke_engine", "verify_workflow_http", "verify_exact_http", "verify_live_http",
-          "verify_spatial_http", "verify_world_sampling_http", "verify_curved_http", "verify_path_http")
+          "verify_spatial_http", "verify_world_sampling_http", "verify_curved_http", "verify_path_http",
+          "verify_saved_results_http")
 
 
 def build(args):

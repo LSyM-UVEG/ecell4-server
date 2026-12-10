@@ -38,7 +38,7 @@ def verify(binary, source_dir):
     archive = CArchiveReader(str(binary))
     pyz = archive.open_embedded_archive("PYZ.pyz")
     modules = {}
-    for module in ("server", "parser", "validation", "engine_startup", "rng_state", "checkpoints", "live_results", "spatial_geometry"):
+    for module in ("server", "parser", "validation", "engine_startup", "rng_state", "checkpoints", "live_results", "spatial_geometry", "saved_results"):
         code = marshal.loads(archive.extract(module)) if module == "server" else pyz.extract(module)
         source = (source_dir / (module + ".py")).read_bytes()
         expected = compile(source, module + ".py", "exec", dont_inherit=True, optimize=0)
