@@ -1,4 +1,4 @@
-"""Exercise the packaged Windows/Linux engine, including automatic port fallback."""
+"""Exercise the packaged engine, including automatic port fallback."""
 
 import argparse
 import ast
@@ -26,8 +26,11 @@ if hasattr(sys.stdout, "reconfigure"):
 def unavailable(port):
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        # WSL1 permits two SO_REUSEADDR listeners on the same address. This
-        # fixture must exclusively occupy it, rather than silently share it.
+        # On macOS the previous server can leave 8765 in TIME_WAIT. Match
+        # socket.create_server so we actually hold the port in that case.
+        # Keep exclusive binding on WSL1, where two reuse listeners can coexist.
+        if sys.platform == "darwin":
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind(("127.0.0.1", port))
         listener.listen()
     except OSError as exc:
