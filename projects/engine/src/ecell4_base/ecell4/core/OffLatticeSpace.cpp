@@ -104,21 +104,31 @@ bool OffLatticeSpace::update_voxel(const ParticleID &pid,
     std::shared_ptr<VoxelPool> new_vp(find_voxel_pool(species));
     std::shared_ptr<VoxelPool> dest_vp(get_voxel_pool_at(to_coord));
 
-    if (dest_vp != new_vp->location())
+    const auto from_coord = get_coord(pid);
+    const auto old_vp = from_coord ? voxels_.at(*from_coord) : std::shared_ptr<VoxelPool>();
+    const auto old_location = old_vp ? old_vp->location() : std::shared_ptr<VoxelPool>();
+    if (from_coord && *from_coord == to_coord && old_vp == new_vp) return false;
+    const auto available = from_coord && *from_coord == to_coord ? old_location : dest_vp;
+
+    if (available != new_vp->location())
     {
         throw NotSupported("Mismatch in the location. Failed to place '" +
                            new_vp->species().serial() + "' to '" +
                            dest_vp->species().serial() + "'.");
     }
 
-    if (boost::optional<coordinate_type> from_coord = get_coord(pid))
+    if (from_coord)
     {
-        // move
-        voxels_.at(*from_coord)->remove_voxel_if_exists(*from_coord);
-
-        // XXX: use location?
-        dest_vp->replace_voxel(to_coord, *from_coord);
-        voxels_.at(*from_coord) = dest_vp;
+        old_vp->remove_voxel_if_exists(*from_coord);
+        if (*from_coord != to_coord) {
+            if (old_location == dest_vp)
+                dest_vp->replace_voxel(to_coord, *from_coord);
+            else {
+                dest_vp->remove_voxel_if_exists(to_coord);
+                old_location->add_voxel(coordinate_id_pair_type(ParticleID(), *from_coord));
+            }
+        }
+        voxels_.at(*from_coord) = old_location;
 
         new_vp->add_voxel(coordinate_id_pair_type(pid, to_coord));
         voxels_.at(to_coord) = new_vp;

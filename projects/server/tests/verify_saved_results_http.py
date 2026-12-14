@@ -1,6 +1,7 @@
 """Verify actual saved files and deletion against a packaged Windows/Linux engine."""
 import json
 import os
+import re
 from pathlib import Path
 import sys
 import tempfile
@@ -36,6 +37,8 @@ def verify(binary):
                     assert not saved.get("error") and not saved.get("warning"), saved
                     assert len(saved["groups"]) == (2 if checkpoints else 1)
                     result_folder = Path(saved["groups"][0]["directory"])
+                    assert re.fullmatch(r"test-[0-9]{4}(?:-[0-9]{2}){5}(?:-[0-9]{1,5})?", result_folder.name), saved
+                    assert saved["run_id"] == result_folder.name, saved
                     stored = json.loads((result_folder / "results.json").read_text())
                     assert stored["timeseries"] == result["timeseries"]
                     assert "saved_data" not in stored
@@ -53,7 +56,7 @@ def verify(binary):
                     assert all(not Path(g["directory"]).exists() for g in saved["groups"])
                     assert Path(kept["groups"][0]["directory"]).exists()
                 assert remove(url, kept)["deleted"]
-                print("SAVED RESULTS: full JSON, model, sizes, checkpoints, keep, authorization and isolated deletion VERIFIED", flush=True)
+                print("SAVED RESULTS: model/date/time directory, full JSON, sizes, checkpoints, keep, authorization and isolated deletion VERIFIED", flush=True)
 
 
 if __name__ == "__main__":

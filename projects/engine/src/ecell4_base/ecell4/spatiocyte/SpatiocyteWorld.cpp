@@ -2,6 +2,7 @@
 #include <stdexcept>
 
 #include "SpatiocyteWorld.hpp"
+#include <array>
 
 namespace ecell4
 {
@@ -193,19 +194,29 @@ bool SpatiocyteWorld::add_molecules(const Species &sp, const Integer &num,
     const MoleculeInfo info(get_molecule_info(sp));
 
     Integer count(0);
+    std::vector<ParticleID> placed;
+    Integer rejected = 0;
     while (count < num)
     {
+        if (rejected >= 100000) {
+            for (auto it = placed.rbegin(); it != placed.rend(); ++it) remove_particle(*it);
+            throw std::invalid_argument("Cannot place molecules in the requested shape: 100000 consecutive rejected samples; inserted molecules rolled back.");
+        }
         const Real3 pos(shape->draw_position(rng_));
         const Voxel voxel(get_voxel_nearby(pos));
 
         if (voxel.get_voxel_pool()->species().serial() != info.loc)
         {
+            ++rejected;
             continue;
         }
-        else if (new_particle(sp, voxel))
+        else if (const auto pid = new_particle(sp, voxel))
         {
+            placed.push_back(*pid);
+            rejected = 0;
             ++count;
         }
+        else ++rejected;
     }
     return true;
 }
@@ -241,6 +252,9 @@ Integer
 SpatiocyteWorld::add_structure3(const Species &sp, const std::string &location,
                                 const std::shared_ptr<const Shape> shape)
 {
+#ifdef ECELL4_LSYM_RUNTIME
+    lsym::RuntimeProfile::Scope geometry_scope(runtime_profile, lsym::RuntimeProfile::Geometry);
+#endif
     Integer count(0);
     for (const auto &space : spaces_)
     {
@@ -273,6 +287,9 @@ Integer
 SpatiocyteWorld::add_structure2(const Species &sp, const std::string &location,
                                 const std::shared_ptr<const Shape> shape)
 {
+#ifdef ECELL4_LSYM_RUNTIME
+    lsym::RuntimeProfile::Scope geometry_scope(runtime_profile, lsym::RuntimeProfile::Geometry);
+#endif
     Integer count(0);
     for (const auto &space : spaces_)
     {
@@ -383,11 +400,17 @@ boost::optional<Voxel> SpatiocyteWorld::check_neighbor(const Voxel &voxel,
 template <>
 const Voxel SpatiocyteWorld::get_neighbor_randomly<3>(const Voxel &voxel)
 {
-    const auto idx(rng()->uniform_int(0, num_neighbors(voxel) - 1));
+#ifdef ECELL4_LSYM_RUNTIME
+    lsym::RuntimeProfile::Scope neighbor_scope(runtime_profile, lsym::RuntimeProfile::Neighbor);
+#endif
+    const auto count = num_neighbors(voxel);
+    if (!count) return voxel;
+    const auto idx(rng()->uniform_int(0, count - 1));
     const auto neighbor = get_neighbor(voxel, idx);
 
     if (const auto neighbors = interfaces_.find(neighbor))
     {
+        if (neighbors->empty()) return voxel;
         const auto idx(rng()->uniform_int(0, neighbors->size() - 1));
         return neighbors->at(idx);
     }
@@ -398,7 +421,30 @@ const Voxel SpatiocyteWorld::get_neighbor_randomly<3>(const Voxel &voxel)
 template <>
 const Voxel SpatiocyteWorld::get_neighbor_randomly<2>(const Voxel &voxel)
 {
+#ifdef ECELL4_LSYM_RUNTIME
+    lsym::RuntimeProfile::Scope neighbor_scope(runtime_profile, lsym::RuntimeProfile::Neighbor);
+#endif
     std::vector<Voxel> neighbors;
+    // HCP has at most twelve neighbors. Avoid allocation and weak/shared
+    // ownership churn in the serial hot path, including reactive fallbacks.
+    const auto space = voxel.space.lock();
+    const auto lattice = dynamic_cast<const LatticeSpaceVectorImpl*>(space.get());
+    if (lattice && typeid(*lattice) == typeid(LatticeSpaceVectorImpl)) {
+        std::array<Integer, 12> coordinates;
+        unsigned count = 0;
+        for (Integer direction = 0; direction < 12; ++direction) {
+            const auto coordinate = lattice->get_neighbor(voxel.coordinate, direction);
+            if (get_dimension(lattice->read_only_voxel_pool(coordinate)->species()) <= Shape::TWO)
+                coordinates[count++] = coordinate;
+        }
+        if (!count) return voxel;
+        const Voxel neighbor(space, coordinates[rng()->uniform_int(0, count - 1)]);
+        if (const auto connected = interfaces_.find(neighbor)) {
+            if (connected->empty()) return voxel;
+            return connected->at(rng()->uniform_int(0, connected->size() - 1));
+        }
+        return neighbor;
+    }
     for (Integer idx = 0; idx < num_neighbors(voxel); ++idx)
     {
         const Voxel neighbor = get_neighbor(voxel, idx);
@@ -409,11 +455,13 @@ const Voxel SpatiocyteWorld::get_neighbor_randomly<2>(const Voxel &voxel)
         neighbors.push_back(neighbor);
     }
 
+    if (neighbors.empty()) return voxel;
     const Integer idx(rng()->uniform_int(0, neighbors.size() - 1));
     const auto neighbor = neighbors.at(idx);
 
     if (const auto neighbors = interfaces_.find(neighbor))
     {
+        if (neighbors->empty()) return voxel;
         const auto idx(rng()->uniform_int(0, neighbors->size() - 1));
         return neighbors->at(idx);
     }

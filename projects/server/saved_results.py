@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
-import uuid
+import unicodedata
 
 from checkpoints import checkpoint_root, job_directory, lock_job
 
@@ -27,13 +27,44 @@ def is_link(path):
 
 
 def run_directory(run_id):
-    if not isinstance(run_id, str) or not re.fullmatch(r"[0-9a-f]{32}", run_id):
+    # Keep previously saved UUID directories accessible with their original tokens.
+    if not isinstance(run_id, str) or not (
+            re.fullmatch(r"[0-9a-f]{32}", run_id) or
+            re.fullmatch(r"[\w-]{1,64}-[0-9]{4}(?:-[0-9]{2}){5}(?:-[0-9]{1,5})?", run_id)):
         raise ValueError("Invalid saved simulation identifier")
     root = results_root().resolve()
     path = root / run_id
     if path.exists() and is_link(path) or path.resolve().parent != root:
         raise ValueError("Invalid saved simulation directory")
     return path
+
+
+def model_name(request):
+    project = request.get("checkpoint_project")
+    name = project.get("modelFileName") if isinstance(project, dict) else None
+    if not isinstance(name, str) or not name.strip():
+        return "ecell4_project"
+    # A model may have come from either platform. Never accept path components.
+    name = re.split(r"[/\\]", name)[-1]
+    name = re.sub(r"\.(?:ec4|json)$", "", name, flags=re.IGNORECASE)
+    name = unicodedata.normalize("NFC", name)
+    name = re.sub(r"[^\w-]+", "-", name).strip("-_")[:64].rstrip("-_")
+    return name or "ecell4_project"
+
+
+def create_run_directory(request, created_at):
+    base = f"{model_name(request)}-{created_at:%Y-%m-%d-%H-%M-%S}"
+    results_root().mkdir(parents=True, exist_ok=True)
+    for number in range(1, 10001):
+        run_id = base if number == 1 else f"{base}-{number}"
+        directory = run_directory(run_id)
+        try:
+            # Exclusive allocation also prevents collisions between concurrent runs.
+            directory.mkdir()
+        except FileExistsError:
+            continue
+        return run_id, directory
+    raise FileExistsError("Too many saved simulations with the same model and timestamp")
 
 
 def files_in(directory):
@@ -58,9 +89,8 @@ def write_json(path, value):
 
 
 def save_results(result, request, checkpoint_directory=None):
-    run_id = uuid.uuid4().hex
-    directory = run_directory(run_id)
-    directory.mkdir(parents=True, exist_ok=False)
+    created_at = datetime.now().astimezone()
+    run_id, directory = create_run_directory(request, created_at)
     token = secrets.token_urlsafe(32)
     checkpoint = None
     warning = None
@@ -81,7 +111,8 @@ def save_results(result, request, checkpoint_directory=None):
             except (OSError, ValueError) as error:
                 warning = f"Results were saved, but checkpoints cannot be managed from this window: {error}"
         result_files = files_in(directory)
-        manifest = {"run_id": run_id, "created_at": datetime.now(timezone.utc).isoformat(),
+        manifest = {"run_id": run_id, "created_at": created_at.astimezone(timezone.utc).isoformat(),
+                    "created_at_local": created_at.isoformat(),
                     "token_sha256": hashlib.sha256(token.encode()).hexdigest(), "checkpoint": checkpoint,
                     "files": result_files}
         write_json(directory / "manifest.json", manifest)

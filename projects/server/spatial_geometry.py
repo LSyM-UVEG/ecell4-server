@@ -129,6 +129,8 @@ def place_in_shape(world, species, location, shape, amount, surface=False):
 # The STL/preview approximates this same closed contour. Geometry is sampled
 # from the continuous solid, not from individual rods or internal membranes.
 CURVED_SOURCE = '''
+_filament_cache = {}
+
 class CurvedFilamentGeometry:
     def __init__(self, center, length, thickness, curvature, rotation):
         import math
@@ -174,6 +176,19 @@ class CurvedFilamentGeometry:
         empty = Sphere(Real3(*(edges*2)), r)
         world.add_structure(volume, empty)
         world.add_structure(surface, empty.surface())
+        # The optional C++ extension only classifies the static geometry.
+        # Standalone exports retain the original independent Python path.
+        import os
+        if os.getenv("ECELL_FILAMENT_BACKEND", "auto") != "python":
+            try:
+                from lsym_resident import add_filament
+            except ImportError:
+                add_filament = None
+            if add_filament is not None:
+                workers = int(os.getenv("ECELL_FILAMENT_THREADS") or min(4, os.cpu_count() or 1))
+                result = add_filament(self, world, volume, surface, parent, Real3, r, _filament_cache, workers)
+                if result is not None:
+                    return result
         # Coordinates of the native HCP lattice, including its alternating rows.
         dx, dy, stagger = r * math.sqrt(8/3), r * math.sqrt(3), r / math.sqrt(3)
         voxels = []

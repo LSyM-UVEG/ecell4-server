@@ -6,6 +6,9 @@ on:
       arch:
         required: true
         type: string
+      backend:
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -28,29 +31,34 @@ jobs:
       - name: Compile and test packaged engine
         env:
           EXPECTED_ARCH: ${{ inputs.arch }}
+          NATIVE_BACKEND: ${{ inputs.backend }}
         run: |
           test "$(python -c 'import platform; print(platform.machine())')" = "$EXPECTED_ARCH"
-          bash build_macos_exe.sh
+          bash build_macos_exe.sh --backend "$NATIVE_BACKEND"
       - name: Upload executable and build report
         uses: actions/upload-artifact@v4
         with:
-          name: macos-${{ inputs.arch }}-build
+          name: macos-${{ inputs.arch }}-${{ inputs.backend }}-build
           include-hidden-files: true
-          path: .build/macos-${{ inputs.arch }}/E-Cell4-Engine-macos-*.tar.gz
+          path: .build/macos-${{ inputs.arch }}-${{ inputs.backend }}/E-Cell4-Engine-*.tar.gz
           if-no-files-found: error
       - name: Upload diagnostics even on failure
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: macos-${{ inputs.arch }}-logs
+          name: macos-${{ inputs.arch }}-${{ inputs.backend }}-logs
           include-hidden-files: true
           path: |
-            .build/macos-${{ inputs.arch }}/*.log
-            .build/macos-${{ inputs.arch }}/native/provenance.json
+            .build/macos-${{ inputs.arch }}-${{ inputs.backend }}/*.log
+            .build/macos-${{ inputs.arch }}-${{ inputs.backend }}/native/provenance.json
 
   clean-machine:
     needs: build
-    runs-on: ${{ inputs.arch == 'arm64' && 'macos-15' || 'macos-15-intel' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ['15', '26']
+    runs-on: ${{ format('macos-{0}{1}', matrix.os, inputs.arch == 'x86_64' && '-intel' || '') }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -59,21 +67,27 @@ jobs:
           python-version: '3.11'
       - uses: actions/download-artifact@v4
         with:
-          name: macos-${{ inputs.arch }}-build
+          name: macos-${{ inputs.arch }}-${{ inputs.backend }}-build
           path: downloaded
       - name: Test without the build environment
+        env:
+          ECELL_WORKSPACE: ${{ github.workspace }}
+          EXPECTED_BACKEND: ${{ inputs.backend }}
+          EXPECTED_OS: ${{ matrix.os }}
         run: |
-          mkdir unpacked
-          tar -xzf downloaded/E-Cell4-Engine-macos-*.tar.gz -C unpacked
+          mkdir -p unpacked .build/tmp
+          export TMPDIR="$PWD/.build/tmp" TMP="$PWD/.build/tmp" TEMP="$PWD/.build/tmp"
+          test "$(sw_vers -productVersion | cut -d. -f1)" = "$EXPECTED_OS"
+          tar -xzf downloaded/E-Cell4-Engine-*.tar.gz -C unpacked
           python -u projects/server/tests/verify_macos_clean.py unpacked
       - name: Upload verified release candidate
         uses: actions/upload-artifact@v4
         with:
-          name: macos-${{ inputs.arch }}
-          path: unpacked/E-Cell4-Engine-macos-*.tar.gz
+          name: macos-${{ inputs.arch }}-${{ inputs.backend }}-verified-${{ matrix.os }}
+          path: unpacked/E-Cell4-Engine-*.tar.gz
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: macos-${{ inputs.arch }}-clean-machine
+          name: macos-${{ inputs.arch }}-${{ inputs.backend }}-clean-machine-${{ matrix.os }}
           path: unpacked/clean-*.log

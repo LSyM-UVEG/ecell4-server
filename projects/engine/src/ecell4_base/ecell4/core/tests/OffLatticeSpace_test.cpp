@@ -168,4 +168,25 @@ BOOST_AUTO_TEST_CASE(OffLatticeSpace_test_neighbor)
     BOOST_CHECK_EQUAL(space.get_neighbor(9, 0), 8);
 }
 
+BOOST_AUTO_TEST_CASE(UpdateAcrossLocationsRestoresSource)
+{
+    const Species membrane("M"), a("A"), b("B");
+    space.make_structure_type(membrane, base.serial());
+    space.make_molecular_type(a, membrane.serial());
+    space.make_molecular_type(b, base.serial());
+    BOOST_REQUIRE(space.add_voxel(membrane, ParticleID(), 0));
+    const auto pid = sidgen();
+    BOOST_REQUIRE(space.update_voxel(pid, a, 0));
+    BOOST_CHECK(!space.update_voxel(pid, b, 1));
+    BOOST_CHECK_EQUAL(space.get_voxel_pool_at(0)->species(), membrane);
+    BOOST_CHECK_EQUAL(space.get_voxel_at(1).pid, pid);
+    BOOST_CHECK_EQUAL(space.num_voxels_exact(a), 0);
+    BOOST_CHECK_EQUAL(space.num_voxels_exact(b), 1);
+    BOOST_CHECK_EQUAL(space.num_voxels_exact(membrane), 1);
+    BOOST_CHECK(space.update_voxel(sidgen(), a, 0));
+    BOOST_CHECK(!space.update_voxel(pid, b, 1));
+    BOOST_CHECK(space.remove_voxel(pid));
+    BOOST_CHECK_EQUAL(space.num_voxels_exact(base), 9);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

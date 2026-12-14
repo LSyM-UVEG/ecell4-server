@@ -26,6 +26,8 @@ jobs:
       fail-fast: false
       matrix:
         arch: [arm64, x86_64]
+        backend: [canonical, threads]
     uses: ./.github/workflows/macos-engine-architecture.yml
     with:
       arch: ${{ matrix.arch }}
+      backend: ${{ matrix.backend }}

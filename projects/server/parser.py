@@ -3,6 +3,7 @@ import math
 import re
 import copy
 import secrets
+import sys
 from pathlib import Path
 from spatial_geometry import voxel_radius, SURFACE_TYPES, SURFACE_SOURCE, PLACEMENT_SOURCE, CURVED_SOURCE, PATH_SOURCE, FILAMENT_TYPES
 from validation import validate_request, UNITS
@@ -184,7 +185,25 @@ class ECell4Parser:
 
     def generatePython(self, json_output_file=None, progress_file=None, checkpoint_directory=None, resume_checkpoint=None, live_file=None):
         validate_request(self.raw)
-        if (self.simulation["checkpointsEnabled"] and self.simulation["solver"] != "ode"
+        cfg = self.simulation
+        self.executor = "native"
+        self.native_reason = None
+        if cfg["solver"] == "spatiocyte" and json_output_file:
+            self.executor = (self.raw.get("simulation") or self.raw.get("config") or {}).get("spatiocyte_executor", "native")
+            if self.executor not in ("native", "auto", "cpu", "threads", "cuda", "metal"):
+                raise ValueError("Invalid Spatiocyte executor")
+            if cfg["checkpointsEnabled"] or cfg["saveRandomState"] or self.raw.get("initial_state"):
+                self.native_reason = "continuation"
+            # Preserve the native trajectory for existing automatic projects
+            # with explicit sites. CPU/threads/CUDA can opt into resident sites.
+            elif len(self.observers) != 1 or (self.structureSites and self.executor in ("auto", "metal")):
+                self.native_reason = "model"
+            if self.native_reason and self.executor not in ("auto", "native"):
+                raise ValueError("This model, observer or continuation requires native Spatiocyte")
+        if self.executor == "native":
+            self.native_reason = None
+        self.resident = self.executor != "native" and not self.native_reason
+        if ((cfg["checkpointsEnabled"] or self.resident) and cfg["solver"] != "ode"
                 and self.simulation["randomSeed"] is None):
             # Future repeats must not acquire new clock-based seeds after a
             # process restart. Choose once and retain it in the saved request.
@@ -525,6 +544,12 @@ class ECell4Parser:
         lines = ["\n# --- Independent runs and real progress ---", "import json, os, time", sampling_source(), f"sampling_config = {schedule_cfg!r}"]
         if save_rng or restore_rng:
             lines += [rng_script_source(), f"rng_store = RandomStateStore(directory={getattr(self, 'rng_directory', None)!r})"]
+        if self.resident:
+            root = Path(__file__).resolve().parents[1] / "engine/backends"
+            folders = ([sys._MEIPASS] if hasattr(sys, "_MEIPASS") else
+                       [str(root / name) for name in ("resident", "cuda/resident")])
+            lines += ["import sys", f"sys.path[:0] = {folders!r}", "from resident_web import select_execution",
+                      "execution_runs = []"]
         lines += ["def initialize_run(run_i):"]
         lines += ["    " + line for line in setup.splitlines()]
         if restore_rng:
@@ -546,6 +571,11 @@ class ECell4Parser:
                   "    report_progress(run_i, 0.0, 'initializing')",
                   "    world, sim, observers, number_observer = initialize_run(run_i)",
                   "    report_progress(run_i, 0.0, 'simulating')"]
+        if self.resident:
+            names = [sp["name"] for sp in self.species]
+            interval = self.observers[number_index]["interval"]
+            lines += [f"    world, sim, number_observer, info = select_execution({self.executor!r}, ({cfg['randomSeed']} + run_i) % (2**31), model, world, sim, number_observer, {names!r}, {interval!r})",
+                      "    execution_runs.append(info)"]
         if save_rng:
             names = ", ".join(repr(sp["name"]) for sp in self.species)
             lines += ["    def capture_rng_frame():",
@@ -553,15 +583,24 @@ class ECell4Parser:
                       "    if run_i == 0:" if spatial else "    if True:",
                       "        rng_frames.append([capture_rng_frame()])"]
         if spatial:
-            lines += ["    def capture_snapshot():", "        return {"]
+            lines += ["    def capture_snapshot():"]
+            if self.resident:
+                lines += ["        if info['actual'] != 'native': return sim.snapshot_positions()"]
+            lines += ["        return {"]
             for sp in self.species:
                 lines.append(f"            {sp['name']!r}: [list(p[1].position()) for p in world.list_particles(Species({sp['name']!r}))],")
             lines += ["        }", "    if run_i == 0:", "        positions_history.append(capture_snapshot())", "        history_times.append(float(sim.t()))"]
         if self.live_file:
             lines.append("    live_view.publish(run_i, sim.t(), world, positions_history, history_times)")
         lines += [f"    for step_i in range({steps}):",
-                  f"        target = sampling_time(sampling_config, step_i + 1, {cfg['startTime']!r})",
-                  "        sim.run(max(0.0, target - sim.t()), observers)"]
+                  f"        target = sampling_time(sampling_config, step_i + 1, {cfg['startTime']!r})"]
+        if self.resident:
+            lines += ["        if info['actual'] != 'native':",
+                      f"            if (step_i + 1) % {snapshot_stride}: continue",
+                      "            sim.advance_to(target)",
+                      "        else: sim.run(max(0.0, target - sim.t()), observers)"]
+        else:
+            lines += ["        sim.run(max(0.0, target - sim.t()), observers)"]
         if spatial:
             lines += [f"        if run_i == 0 and (step_i + 1) % {snapshot_stride} == 0:", "            positions_history.append(capture_snapshot())", "            history_times.append(float(sim.t()))"]
         if save_rng:
@@ -570,8 +609,10 @@ class ECell4Parser:
         if self.live_file:
             lines.append("        live_view.publish(run_i, sim.t(), world, positions_history, history_times)")
         lines += [f"        report_progress(run_i, max(0.0, float(sim.t()) - {cfg['startTime']!r}), 'simulating')",
-                  "    all_results.append(np.array(number_observer.data()))",
-                  f"report_progress({repeats - 1}, {cfg['duration']}, 'finalizing')", ""]
+                  "    all_results.append(np.array(number_observer.data()))"]
+        if self.resident:
+            lines += ["    if info['actual'] != 'native': sim.finish()"]
+        lines += [f"report_progress({repeats - 1}, {cfg['duration']}, 'finalizing')", ""]
         if save_rng or restore_rng:
             lines += ["rng_store.close()"]
         return "\n".join(lines)
@@ -845,6 +886,9 @@ class ECell4Parser:
         lines.append("out_dict['positions_run'] = 1")
         names_str = ", ".join([f'"{sp["name"]}"' for sp in self.species])
         lines.append(f'out_dict["species_names"] = [{names_str}]')
+        if sim["solver"] == "spatiocyte":
+            runs = "execution_runs" if self.resident else repr([dict(actual="native", reason=self.native_reason)])
+            lines.append(f"out_dict['execution'] = dict(requested={self.executor!r}, runs={runs})")
         lines.append('out_dict["timeseries"] = [res.tolist() for res in all_results]')
         
         lines.append(f'out_dict["solver"] = "{sim["solver"]}"')

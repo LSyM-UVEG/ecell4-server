@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <iterator>
 #include <memory>
+#include <cstdint>
 
 #include "types.hpp"
 #include "Species.hpp"
@@ -49,6 +50,9 @@ public:
     {
         ;
     }
+
+    // Derived solver caches are invalidated by every public model mutation.
+    std::uint64_t revision() const { return revision_; }
 
     // ModelTraits
 
@@ -119,6 +123,7 @@ protected:
 protected:
 
     species_container_type species_attributes_;
+    std::uint64_t revision_ = 0;
     std::vector<bool> species_attributes_proceed_;  //XXX:
     reaction_rule_container_type reaction_rules_;
 

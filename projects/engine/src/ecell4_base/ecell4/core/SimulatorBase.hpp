@@ -2,6 +2,8 @@
 #define ECELL4_SIMULATOR_BASE_HPP
 
 #include <time.h>
+#include <cmath>
+#include <stdexcept>
 
 #include "Model.hpp"
 #include "Simulator.hpp"
@@ -139,15 +141,20 @@ public:
 
     void run(const Real& duration, const bool is_dirty=true)
     {
-        if (is_dirty)
+        if (!(duration >= 0) || !std::isfinite(duration))
+            throw std::invalid_argument("Simulation duration must be finite and nonnegative");
+        if (is_dirty && duration > 0)
         {
             initialize();
         }
 
         const Real upto(t() + duration);
-        while (step(upto))
+        while (next_time() <= upto || t() < upto)
         {
-            ; // do nothing
+            if (next_time() <= upto)
+                step();
+            else
+                step(upto);
         }
     }
 
@@ -177,7 +184,9 @@ public:
 
     void run(const Real& duration, std::vector<std::shared_ptr<Observer> > observers, const bool is_dirty=true)
     {
-        if (is_dirty)
+        if (!(duration >= 0) || !std::isfinite(duration))
+            throw std::invalid_argument("Simulation duration must be finite and nonnegative");
+        if (is_dirty && duration > 0)
         {
             initialize();
         }
@@ -208,9 +217,17 @@ public:
         while (true)
         {
             bool running = true;
-            while (next_time() < std::min(scheduler.next_time(), upto))
+            const Real boundary(std::min(scheduler.next_time(), upto));
+            // An observation is a completed time boundary: dispatch every
+            // event tied at that time, in the scheduler's deterministic order.
+            // A partial step can create a zero-delay event at the boundary;
+            // drain that event too before publishing the observation.
+            while (next_time() <= boundary || t() < boundary)
             {
-                step();
+                if (next_time() <= boundary)
+                    step();
+                else
+                    step(boundary);
 
                 if (!fire_observers(observers.begin(), offset))
                 {
@@ -225,11 +242,6 @@ public:
             }
             else if (upto >= scheduler.next_time())
             {
-                step(scheduler.next_time());
-                if (!fire_observers(observers.begin(), offset))
-                {
-                    running = false;
-                }
                 EventScheduler::value_type top(scheduler.pop());
                 top.second->fire();
                 running = (
@@ -242,8 +254,6 @@ public:
             }
             else
             {
-                step(upto);
-                fire_observers(observers.begin(), offset);
                 break;
             }
         }

@@ -2,6 +2,8 @@
 #define ECELL4_LATTICE_SPACE_VECTOR_IMPL_HPP
 
 #include "HCPLatticeSpace.hpp"
+#include <cstdint>
+#include <array>
 
 namespace ecell4
 {
@@ -78,7 +80,37 @@ public:
     }
 
     bool is_periodic() const { return is_periodic_; }
-
+    // Read phase only. Caller must keep this space alive and prohibit writes
+    // until all workers have joined the phase barrier.
+    const VoxelPool* read_only_voxel_pool(coordinate_type coord) const {
+        return voxels_.at(coord).get();
+    }
+    // Short, bounded probe owned by the submitting simulation thread. It
+    // observes writes during one reaction, not during the whole diffusion walk.
+    struct WriteProbe {
+        std::array<std::pair<coordinate_type,const VoxelPool*>,64> before;
+        std::size_t count=0;
+        bool overflow=false;
+    };
+    void begin_write_probe(WriteProbe& probe) {
+        if (write_probe_) throw std::logic_error("Nested lattice write probe");
+        probe.count=0; probe.overflow=false; write_probe_=&probe;
+    }
+    void end_write_probe() { write_probe_=nullptr; }
+    std::uint64_t neighbor_revision() const { return neighbor_revision_; }
+#ifdef ECELL4_CUDA
+    bool cuda_periodic_site(coordinate_type coord) const { return voxels_.at(coord) == periodic_; }
+    // Bounded journal of occupancy writes. Device mirrors acknowledge only
+    // after a completed batch; a second consumer forces a complete refresh.
+    bool cuda_requires_full() const { return cuda_full_; }
+    std::uint64_t cuda_epoch() const { return cuda_epoch_; }
+    const std::vector<coordinate_type>& cuda_changes() const { return cuda_changes_; }
+    void cuda_acknowledge_changes() {
+        cuda_changes_.reserve(65536);
+        cuda_changes_.clear(); cuda_full_ = false; cuda_tracking_ = true;
+        ++cuda_epoch_;
+    }
+#endif
 #ifdef WITH_HDF5
     /*
      * HDF5 Save
@@ -118,7 +150,36 @@ protected:
     coordinate_type get_coord(const ParticleID &pid) const;
 
 protected:
+    void note_cuda_change(coordinate_type coord) {
+        if (write_probe_) {
+            if (write_probe_->count < write_probe_->before.size())
+                write_probe_->before[write_probe_->count++]={coord,voxels_.at(coord).get()};
+            else write_probe_->overflow=true;
+        }
+        // A periodic marker can be removed or moved through low-level APIs.
+        // Ordinary molecular hops do not change lattice topology.
+        if (voxels_.at(coord)==periodic_) ++neighbor_revision_;
+#ifdef ECELL4_CUDA
+        if (!cuda_tracking_ || cuda_full_) return;
+        if (cuda_changes_.size() == 65536) {
+            cuda_full_ = true; cuda_changes_.clear();
+        } else cuda_changes_.push_back(coord);
+#endif
+    }
+    void invalidate_cuda() {
+        ++neighbor_revision_;
+#ifdef ECELL4_CUDA
+        cuda_full_ = true; cuda_changes_.clear();
+#endif
+    }
+#ifdef ECELL4_CUDA
+    std::vector<coordinate_type> cuda_changes_;
+    bool cuda_tracking_ = false, cuda_full_ = true;
+    std::uint64_t cuda_epoch_ = 0;
+#endif
     bool is_periodic_;
+    WriteProbe* write_probe_=nullptr;
+    std::uint64_t neighbor_revision_=0;
 
     voxel_container voxels_;
 

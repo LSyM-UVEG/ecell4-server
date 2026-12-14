@@ -20,6 +20,18 @@ void ZerothOrderReactionEvent::fire_()
 {
     ReactionInfo rinfo(world_->t());
 
+    // Validate the complete product batch before changing occupancy. A
+    // multi-product reaction must never leave a partial stoichiometry.
+    std::map<const VoxelPool*, Integer> required;
+    for (const auto &sp : rule_.products()) {
+        const auto info = world_->get_molecule_info(sp);
+        const auto target = world_->find_space_and_voxel_pool(Species(info.loc));
+        if (!target || ++required[target->second.get()] > target->second->size()) {
+            time_ += draw_dt();
+            return;
+        }
+    }
+
     for (const auto &sp : rule_.products())
     {
         const MoleculeInfo info(world_->get_molecule_info(sp));
@@ -80,6 +92,8 @@ FirstOrderReactionEvent::FirstOrderReactionEvent(
     : SpatiocyteEvent(t), world_(world), rng_(world->rng()), rule_(rule)
 {
     // assert(rule_.reactants().size() == 1);
+    if (rule_.products().size() > 2)
+        throw NotSupported("Spatiocyte first-order reactions support at most two products");
     time_ = t + draw_dt();
 }
 
@@ -97,10 +111,12 @@ void FirstOrderReactionEvent::fire_()
         push_reaction(std::make_pair(rule_, rinfo));
     }
     break;
-    case 1:
-        push_reaction(std::make_pair(
-            rule_, apply_a2b(world_, reactant_item, *(products.begin()))));
+    case 1: {
+        ReactionInfo rinfo(apply_a2b(world_, reactant_item, *(products.begin())));
+        if (rinfo.has_occurred())
+            push_reaction(std::make_pair(rule_, rinfo));
         break;
+    }
     case 2: {
         ReactionInfo rinfo(apply_a2bc(world_, reactant_item,
                                       *(products.begin()),

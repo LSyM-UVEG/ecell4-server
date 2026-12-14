@@ -148,7 +148,9 @@ def checkpoint_workflow(url):
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         item = next(row for row in request(url, "/checkpoints")["checkpoints"] if row["job_id"] == interrupted)
-        if item["status"] != "running":
+        # Listing can briefly see "interrupted" between worker removal and
+        # the final cancellation status being written by the response cleanup.
+        if item["status"] == "cancelled":
             break
         time.sleep(.1)
     assert item["status"] == "cancelled", item

@@ -121,5 +121,8 @@ def prepare_source(destination, cache):
     with tempfile.TemporaryDirectory(prefix="engine-source-", dir=scratch / "tmp") as temporary:
         combined = Path(temporary) / "source"
         shutil.copytree(SOURCE, combined)
+        shutil.copytree(ENGINE / "profiling", combined / "lsym/profiling")
+        shutil.copytree(ENGINE / "backends/threads", combined / "lsym/threads")
+        shutil.copytree(ENGINE / "backends/cuda", combined / "lsym/cuda")
         extract(download(load_lock()["greens_functions"], cache), combined / "greens_functions")
         return sync_tree(combined, destination)

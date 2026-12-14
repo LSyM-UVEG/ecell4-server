@@ -9,6 +9,13 @@ using namespace ecell4::python_api;
 
 PYBIND11_MODULE(ecell4_base, m) {
     m.attr("__lsym_reproducibility__") = "sorted-species-v1";
+#ifdef ECELL4_CUDA
+    m.attr("__lsym_backend__") = "cuda-volume-reaction-v2";
+#elif defined(ECELL4_THREADS)
+    m.attr("__lsym_backend__") = "std-thread-volume-reaction-v3";
+#else
+    m.attr("__lsym_backend__") = "canonical";
+#endif
     py::module m_core       = m.def_submodule("core",       "A submodule of ecell4_base");
     py::module m_bd         = m.def_submodule("bd",         "A submodule of ecell4_base");
     py::module m_egfrd      = m.def_submodule("egfrd",      "A submodule of ecell4_base");

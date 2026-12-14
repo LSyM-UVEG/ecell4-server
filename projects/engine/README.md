@@ -1,5 +1,22 @@
 # Reproducible Spatiocyte builds
 
+## Tres variantes del proyecto
+
+- **Canónica:** `src/ecell4_base/`, referencia actualmente serial, basada en el
+  Spatiocyte oficial de E-Cell con nuestras modificaciones mantenidas en SVN.
+- **Multihilo CPU:** `backends/threads/`, implementación revisada con `std::thread`
+  para preparar vecindades 2D/3D y umbrales de reacción, seleccionable al compilar.
+- **CUDA:** `backends/cuda/`, vecindades y umbrales de reacción en GPU NVIDIA;
+  RNG, movimientos y aplicación de reacciones mantienen el orden canónico en CPU.
+
+La canónica se conserva como referencia al desarrollar las otras dos variantes.
+La base actualmente incorporada es el sdist oficial `ecell4_base 2.1.2`; el
+origen y su SHA-256 figuran en `upstream.lock.json`. Las actualizaciones desde
+GitHub siguen `UPSTREAM.md`. No se necesita volver a clonar el código original
+para editar estos fuentes, ni se afirma que la copia sea ya la última de GitHub.
+
+## Reproducibility
+
 The upstream `ecell4_base` 2.1.2 library enumerates molecular pools using
 `std::unordered_map`. `SpatiocyteSimulator::initialize()` registers events in
 that order, assigning random draws to different reactions on different C++
@@ -15,7 +32,28 @@ downloads only the checksum-pinned `greens_functions` dependency. The maintained
 source sorts species by their serial/name before registering Spatiocyte events. Reaction definitions, rates, and the RNG
 algorithm are preserved. The patched extension exposes
 `__lsym_reproducibility__ = "sorted-species-v1"` and its wheel version is
-`2.1.2+lsym.2`. Existing seeded trajectories can change after the sorting fix.
+`2.1.2+lsym.7` (canonical), `2.1.2+lsym.7.threads` (threads) or
+`2.1.2+lsym.7.cuda1` (hybrid CUDA).
+The sorting fix originally shipped in the earlier `lsym.1`/`lsym.2` builds.
+
+La revisión `lsym.4` corrige errores científicos de eventos, canales competidores,
+consumo de partículas y ubicación/creación de productos. Optimiza primero la
+canónica con máscaras compactas y un índice espacial de vecindad fuera de la red;
+`std-thread-surface-v2` reutiliza esos kernels. Los casos corregidos pueden cambiar
+respecto a `lsym.3`: consultar el [informe de auditoría](../../docs/spatiocyte-audit-v2.md).
+Conservar los ejecutables anteriores para sus checkpoints exactos.
+
+`lsym.6` corrige colocaciones parciales, soporte de partículas actualizadas,
+registros de reacción, intervalos nulos, observadores ante eventos simultáneos
+y asignación de productos. Véanse el [informe de consistencia](../../docs/spatiocyte-consistency.md)
+y `tests/test_spatiocyte_consistency.py`. Las correcciones nacen en la canónica
+y se comparten con hilos/CUDA; no trasladan la cinética a PBD.
+
+`lsym.7` conserva máscaras superficiales mientras su elegibilidad no cambie,
+cachea canales competidores con invalidación por revisión del modelo y añade
+cálculo por lotes de vecinos 3D y umbrales de aceptación. Véanse las decisiones,
+los controles, la comparación exacta con `lsym.6` y las mediciones en
+[spatiocyte-compute.md](../../docs/spatiocyte-compute.md).
 
 ## Exact continuation
 
@@ -66,9 +104,17 @@ hosts, Python 3.11 and the pinned conda dependencies in `../server/macos-environ
 It sets the target architecture and minimum OS explicitly and uses delocate to
 bundle native libraries before PyInstaller. Both native builds and packaged
 functional checks passed in [GitHub Actions](https://github.com/rmtnez/ECELL4/actions/runs/48315590793).
-Final clean-machine verification for the current release is blocked by GitHub
-account billing. See `../../docs/macos.md` for status and retry instructions.
-The Windows/Linux native code is unchanged.
+Those macOS artifacts use the earlier canonical native release. This first
+threads release is built and validated separately on Windows and Linux; it does
+not replace the verified canonical macOS downloads. See `../../docs/macos.md`.
+
+The resident scheduler now has a shared editor adapter in
+`backends/resident/resident_web.py`. The reference wheel is still used for
+initialization and exact native recovery. The optional Apple implementation
+in `backends/metal/` uses the existing C++ thread pool and Metal compute
+encoders. Its host-side transaction tests run on Windows and Linux. Building
+and validating the Apple binaries remains pending. See
+[the verification report](../../docs/resident-webmetal-20261213.md).
 
 `GET /version` identifies the engine release and the native patch. The packaged
 smoke test rejects the unpatched upstream library.
@@ -107,7 +153,8 @@ In the exported engine source ZIP, run `python -B build.py --build-dir
 .build/native`. The wheel is in `.build/native/wheels/`; this requires no server,
 React, Node or FastAPI. On Windows supply `--prefix` and build from an x64
 Visual Studio developer terminal. Dependencies and strict floating-point flags
-are unchanged. The source matches the previous 430-file build input exactly.
+are unchanged. The original project separation preserved 430 build inputs;
+current provenance also records the explicit profiling and threads adapters.
 
 The 2.1.2 baseline is intentionally preserved during this reorganization; it is
 not a claim that 2.1.2 is the newest GitHub commit. `upstream.lock.json` identifies
@@ -115,6 +162,11 @@ the exact unmodified ancestor by URL and SHA-256. `upstream.py` stages a real
 three-way merge and refuses to apply unresolved conflicts or overwrite edits
 made after preparation. See `UPSTREAM.md` for the standalone workflow.
 
-Future implementations live in `backends/threads` (standard C++ threads, no MPI
-or OpenMP) and `backends/cuda` (NVIDIA initially). Neither is implemented or
-advertised as available. Keep solver code and tests independent of HTTP.
+Build the CPU backend with `--backend threads`, and set the worker count with
+`ECELL_SPATIOCYTE_THREADS=4` or `world.set_num_threads(4)`. It preserves serial
+RNG, reaction and event ordering; the current parallel scope is surface-neighbor
+preparation on built-in HCP spaces. The default count is 1. See
+[`backends/threads/README.md`](backends/threads/README.md) for profiling,
+statistical comparison, fallbacks and checkpoint compatibility. Build CUDA with
+`--backend cuda`; see [`backends/cuda/README.md`](backends/cuda/README.md).
+Neither backend depends on HTTP.

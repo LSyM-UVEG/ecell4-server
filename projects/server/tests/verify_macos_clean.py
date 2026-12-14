@@ -14,7 +14,7 @@ def main(folder):
     report = json.loads((folder / "report.json").read_text())
     binary = folder / report["filename"]
     subprocess.run(["codesign", "--verify", "--strict", "--verbose=2", str(binary)], check=True)
-    checks = ["smoke_engine", "verify_workflow_http", "verify_saved_results_http"]
+    checks = ["smoke_engine", "verify_workflow_http", "verify_saved_results_http", "verify_resident_http"]
     for check in checks:
         log_path = folder / f"clean-{check}.log"
         with log_path.open("wb") as log:
@@ -23,6 +23,8 @@ def main(folder):
         print(log_path.read_text(errors="replace"), flush=True)
         result.check_returncode()
     record = {"sha256": report["sha256"], "architecture": platform.machine(),
+              "backend": report.get("backend", "canonical"), "macos_version": platform.mac_ver()[0],
+              "metal_device_tested": "PASS metal " in (folder / "clean-verify_resident_http.log").read_text(),
               "platform": platform.platform(), "checks": checks, "status": "passed"}
     (folder / "clean-verification.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     with tarfile.open(folder / (report["filename"] + '.tar.gz'), 'w:gz') as archive:

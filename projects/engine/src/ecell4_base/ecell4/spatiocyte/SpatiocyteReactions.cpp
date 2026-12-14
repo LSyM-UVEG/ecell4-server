@@ -9,6 +9,28 @@ namespace spatiocyte
 
 // Utilities
 
+static bool same_site(const Voxel& a, const Voxel& b)
+{
+    return a.coordinate == b.coordinate && !a.space.owner_before(b.space) &&
+           !b.space.owner_before(a.space);
+}
+
+// Read-only validation of post-removal locations before consuming reactants.
+// Rejected placement must not even register empty product pools. An absent
+// product pool can be created on the already-existing, validated location.
+static bool product_fits(std::shared_ptr<SpatiocyteWorld> world,
+                         const Species& species, const Voxel& site, bool clear)
+{
+    const auto space = site.space.lock();
+    const auto occupied = site.get_voxel_pool();
+    const auto available = clear ? occupied->location() : occupied;
+    if (!available) return false;
+    const auto info = world->get_molecule_info(species);
+    if (available->species().serial() != info.loc) return false;
+    return !space->has_species(species) ||
+           space->find_voxel_pool(species)->location() == available;
+}
+
 inline const std::string get_serial(std::shared_ptr<SpatiocyteWorld> world,
                                     const Voxel &voxel)
 {
@@ -28,6 +50,7 @@ static inline void make_product(std::shared_ptr<SpatiocyteWorld> world,
                                 ReactionInfo &rinfo, const Species &species,
                                 const Voxel voxel)
 {
+    const auto before = rinfo.products().size();
     if (world->has_species(species) &&
         world->find_voxel_pool(species)->is_structure())
     {
@@ -45,6 +68,8 @@ static inline void make_product(std::shared_ptr<SpatiocyteWorld> world,
             rinfo.add_product(ReactionInfo::Item(*new_pid, species, voxel));
         }
     }
+    if (rinfo.products().size() != before + 1)
+        throw IllegalState("Product insertion failed after reaction placement validation");
 }
 
 // Application of reactions
@@ -63,6 +88,8 @@ ReactionInfo apply_a2b(std::shared_ptr<SpatiocyteWorld> world,
 
     if (aserial == bloc || aloc == bloc || aloc == bserial)
     {
+        if (aloc != bserial && !product_fits(world, product_species, voxel, aserial != bloc))
+            return rinfo;
         // A is the location of B (B can be placed on A),
         // or A is on the location of B,
         // or A is on B.
@@ -95,6 +122,8 @@ ReactionInfo apply_a2b(std::shared_ptr<SpatiocyteWorld> world,
         if (boost::optional<Voxel> neighbor =
                 world->check_neighbor(voxel, bloc))
         {
+            if (same_site(voxel, *neighbor) || !product_fits(world, product_species, *neighbor, false))
+                return rinfo;
             // The neighbor is the location of B.
             // Place B at the neighbor, and remove A.
             rinfo.add_reactant(reactant_item);
@@ -133,46 +162,44 @@ ReactionInfo apply_a2bc(std::shared_ptr<SpatiocyteWorld> world,
 
         boost::optional<Voxel> neighbor(world->check_neighbor(voxel, cloc));
 
-        if (!neighbor)
+        if (neighbor && !same_site(voxel, *neighbor) &&
+            (aloc == bserial || product_fits(world, product_species0, voxel, aserial != bloc)) &&
+            product_fits(world, product_species1, *neighbor, false))
         {
-            // TODO: C cannot be on the neighbor.
+            rinfo.add_reactant(reactant_item);
+
+            if (aserial != bloc)
+            {
+                // Remove A once if A is not the location of a new B-molecule
+                voxel.clear();
+            }
+
+            // No need to remove the neighbor because it's the location of C
+            // neighbor.first.clear();
+
+            if (aloc != bserial)
+            {
+                // Place a new B-molecule at the position of A
+                make_product(world, rinfo, product_species0, voxel);
+            }
+            else
+            {
+                // When B is the location of A, it's enough to remove A
+                std::pair<ParticleID, Species> id_species_pair(
+                    world->get_voxel_at(voxel));
+                rinfo.add_product(ReactionInfo::Item(
+                    id_species_pair.first, id_species_pair.second, voxel));
+            }
+
+            // Place a new C-molecule at the neighbor
+            make_product(world, rinfo, product_species1, *neighbor);
+
             return rinfo;
         }
-
-        const std::string nserial(get_serial(world, *neighbor));
-        const std::string nloc(get_location(world, *neighbor));
-
-        rinfo.add_reactant(reactant_item);
-
-        if (aserial != bloc)
-        {
-            // Remove A once if A is not the location of a new B-molecule
-            voxel.clear();
-        }
-
-        // No need to remove the neighbor because it's the location of C
-        // neighbor.first.clear();
-
-        if (aloc != bserial)
-        {
-            // Place a new B-molecule at the position of A
-            make_product(world, rinfo, product_species0, voxel);
-        }
-        else
-        {
-            // When B is the location of A, it's enough to remove A
-            std::pair<ParticleID, Species> id_species_pair(
-                world->get_voxel_at(voxel));
-            rinfo.add_product(ReactionInfo::Item(
-                id_species_pair.first, id_species_pair.second, voxel));
-        }
-
-        // Place a new C-molecule at the neighbor
-        make_product(world, rinfo, product_species1, *neighbor);
-
-        return rinfo;
     }
-    else if (aserial == cloc || aloc == cloc || aloc == cserial)
+    // A failed first assignment has not changed the world. Try the other
+    // product on the original site before rejecting the reaction.
+    if (aserial == cloc || aloc == cloc || aloc == cserial)
     {
         // A is the locaiton of C,
         // or A is on the location of C,
@@ -180,7 +207,7 @@ ReactionInfo apply_a2bc(std::shared_ptr<SpatiocyteWorld> world,
         // B must be placed at the neighbor
         boost::optional<Voxel> neighbor(world->check_neighbor(voxel, bloc));
 
-        if (!neighbor)
+        if (!neighbor || same_site(voxel, *neighbor))
         {
             // TODO: B cannot be on the neighbor.
             return rinfo;
@@ -188,6 +215,9 @@ ReactionInfo apply_a2bc(std::shared_ptr<SpatiocyteWorld> world,
 
         const std::string nserial(get_serial(world, *neighbor));
         const std::string nloc(get_location(world, *neighbor));
+
+        if (!product_fits(world, product_species0, *neighbor, false) ||
+            (aloc != cserial && !product_fits(world, product_species1, voxel, aserial != cloc))) return rinfo;
 
         rinfo.add_reactant(reactant_item);
 
@@ -254,6 +284,7 @@ ReactionInfo apply_ab2c(std::shared_ptr<SpatiocyteWorld> world,
 
     if (tserial == location || tloc == location)
     {
+        if (!product_fits(world, product_species, voxel1, tserial != location)) return rinfo;
         // B is on the location of C, or the location itself.
         // Place C at the coordinate of B, and remove A.
         rinfo.add_reactant(reactant_item0);
@@ -270,6 +301,7 @@ ReactionInfo apply_ab2c(std::shared_ptr<SpatiocyteWorld> world,
     }
     else if (fserial == location || floc == location)
     {
+        if (!product_fits(world, product_species, voxel0, fserial != location)) return rinfo;
         // A is on the location of C, or the location itself.
         // Place C at the coordinate of A, and remove B.
         rinfo.add_reactant(reactant_item0);
@@ -321,10 +353,18 @@ ReactionInfo apply_ab2cd(std::shared_ptr<SpatiocyteWorld> world,
     const std::string cloc(world->get_molecule_info(product_species0).loc);
     const std::string dloc(world->get_molecule_info(product_species1).loc);
 
-    if (aserial == cloc || aloc == cloc)
+    // Prefer a complete assignment to the two reactant sites before trying
+    // neighbors. A product compatible with both sites must not steal the
+    // only site available to the other product (C+D versus D+C).
+    const bool reverse_fits = (aserial == dloc || aloc == dloc) &&
+                              (bserial == cloc || bloc == cloc);
+    if ((aserial == cloc || aloc == cloc) &&
+        ((bserial == dloc || bloc == dloc) || !reverse_fits))
     {
         if (bserial == dloc || bloc == dloc)
         {
+            if (!product_fits(world, product_species0, src, aserial != cloc) ||
+                !product_fits(world, product_species1, dst, bserial != dloc)) return ReactionInfo(world->t());
             if (aserial != cloc)
             {
                 // Remove A once if A is not the location of C
@@ -343,8 +383,10 @@ ReactionInfo apply_ab2cd(std::shared_ptr<SpatiocyteWorld> world,
         {
             boost::optional<Voxel> neighbor(world->check_neighbor(dst, dloc));
 
-            if (neighbor)
+            if (neighbor && !same_site(src, *neighbor))
             {
+                if (!product_fits(world, product_species0, src, aserial != cloc) ||
+                    !product_fits(world, product_species1, *neighbor, false)) return ReactionInfo(world->t());
                 dst.clear();
                 if (aserial != cloc)
                 {
@@ -359,8 +401,10 @@ ReactionInfo apply_ab2cd(std::shared_ptr<SpatiocyteWorld> world,
     }
     else if (aserial == dloc || aloc == dloc)
     {
-        if (bserial == cloc || bloc == dloc)
+        if (bserial == cloc || bloc == cloc)
         {
+            if (!product_fits(world, product_species0, dst, bserial != cloc) ||
+                !product_fits(world, product_species1, src, aserial != dloc)) return ReactionInfo(world->t());
             if (aserial != dloc)
             {
                 // Remove A once if A is not the location of D
@@ -379,8 +423,10 @@ ReactionInfo apply_ab2cd(std::shared_ptr<SpatiocyteWorld> world,
         {
             boost::optional<Voxel> neighbor(world->check_neighbor(dst, cloc));
 
-            if (neighbor)
+            if (neighbor && !same_site(src, *neighbor))
             {
+                if (!product_fits(world, product_species0, *neighbor, false) ||
+                    !product_fits(world, product_species1, src, aserial != dloc)) return ReactionInfo(world->t());
                 dst.clear();
                 if (aserial != dloc)
                 {
@@ -398,6 +444,9 @@ ReactionInfo apply_ab2cd(std::shared_ptr<SpatiocyteWorld> world,
         if (boost::optional<Voxel> neighbor =
                 (world->check_neighbor(dst, dloc)))
         {
+            if (same_site(dst, *neighbor) ||
+                !product_fits(world, product_species0, dst, bserial != cloc) ||
+                !product_fits(world, product_species1, *neighbor, false)) return ReactionInfo(world->t());
             src.clear();
             if (bserial != cloc)
             {
@@ -411,8 +460,11 @@ ReactionInfo apply_ab2cd(std::shared_ptr<SpatiocyteWorld> world,
     }
     else if (bserial == dloc || bloc == dloc)
     {
-        if (boost::optional<Voxel> neighbor = world->check_neighbor(dst, dloc))
+        if (boost::optional<Voxel> neighbor = world->check_neighbor(dst, cloc))
         {
+            if (same_site(dst, *neighbor) ||
+                !product_fits(world, product_species0, *neighbor, false) ||
+                !product_fits(world, product_species1, dst, bserial != dloc)) return ReactionInfo(world->t());
             src.clear();
             if (bserial != dloc)
             {
@@ -433,6 +485,7 @@ apply_second_order_reaction(std::shared_ptr<SpatiocyteWorld> world,
                             const ReactionInfo::Item &reactant_item0,
                             const ReactionInfo::Item &reactant_item1)
 {
+    if (same_site(reactant_item0.voxel, reactant_item1.voxel)) return ReactionInfo(world->t());
     const ReactionRule::product_container_type &products(
         reaction_rule.products());
 
@@ -447,7 +500,7 @@ apply_second_order_reaction(std::shared_ptr<SpatiocyteWorld> world,
         return apply_ab2cd(world, reactant_item0, reactant_item1,
                            products.at(0), products.at(1));
     default:
-        return ReactionInfo(world->t());
+        throw NotSupported("Spatiocyte second-order reactions support at most two products");
     }
 }
 

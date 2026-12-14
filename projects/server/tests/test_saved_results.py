@@ -1,4 +1,6 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 import os
 from pathlib import Path
 import sys
@@ -47,6 +49,56 @@ class SavedResultsTests(unittest.TestCase):
         self.assertFalse(folder.exists())
         self.assertFalse(checkpoint.exists())
         self.assertTrue(run_directory(other["run_id"]).exists())
+
+    def test_model_filename_and_local_timestamp(self):
+        request = {"checkpoint_project": {"modelFileName": "dos_bastones_cruzados.ec4"}}
+        with patch("saved_results.datetime") as clock:
+            clock.now.return_value = datetime(2026, 12, 11, 14, 5, 6)
+            saved = save_results(self.result, request)
+        self.assertEqual(saved["run_id"], "dos_bastones_cruzados-2026-12-11-14-05-06")
+        self.assertEqual(Path(saved["groups"][0]["directory"]).name, saved["run_id"])
+        manifest = json.loads((run_directory(saved["run_id"]) / "manifest.json").read_text())
+        self.assertTrue(manifest["created_at_local"].startswith("2026-12-11T14:05:06"))
+        self.assertEqual(datetime.fromisoformat(manifest["created_at"]),
+                         datetime.fromisoformat(manifest["created_at_local"]))
+
+    def test_same_second_concurrent_runs_keep_separate_results(self):
+        request = {"checkpoint_project": {"modelFileName": "cell.ec4"}}
+        with patch("saved_results.datetime") as clock:
+            clock.now.return_value = datetime(2026, 12, 11, 14, 5, 6)
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                saved = list(pool.map(lambda number: save_results({"run": number}, request), range(8)))
+        self.assertEqual(len({entry["run_id"] for entry in saved}), 8)
+        self.assertEqual({entry["run_id"] for entry in saved},
+                         {"cell-2026-12-11-14-05-06"} |
+                         {f"cell-2026-12-11-14-05-06-{i}" for i in range(2, 9)})
+        for number, entry in enumerate(saved):
+            self.assertEqual(json.loads((run_directory(entry["run_id"]) / "results.json").read_text()),
+                             {"run": number})
+
+    def test_model_names_are_safe_and_preserve_unicode(self):
+        cases = [(r"C:\models\célula: A?.ec4", "célula-A"),
+                 ("../../celula.json", "celula"), ("...ec4", "ecell4_project"),
+                 ("", "ecell4_project"), (None, "ecell4_project"),
+                 ("a" * 100 + ".ec4", "a" * 64)]
+        for name, expected in cases:
+            with self.subTest(name=name), patch("saved_results.datetime") as clock:
+                clock.now.return_value = datetime(2026, 12, 11, 14, 5, 6)
+                entry = save_results(self.result, {"checkpoint_project": {"modelFileName": name}})
+                self.assertTrue(entry["run_id"].startswith(expected + "-2026-12-11-14-05-06"))
+                self.assertEqual(run_directory(entry["run_id"]).parent, self.root / "results")
+
+    def test_existing_uuid_directories_still_work(self):
+        saved = save_results(self.result, {})
+        legacy_id = "a" * 32
+        folder = run_directory(saved["run_id"])
+        legacy = run_directory(legacy_id)
+        folder.rename(legacy)
+        manifest = json.loads((legacy / "manifest.json").read_text())
+        manifest["run_id"] = legacy_id
+        (legacy / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        self.assertTrue(delete_results(legacy_id, saved["delete_token"])["deleted"])
+        self.assertFalse(legacy.exists())
 
     def test_invalid_authorization_and_paths_preserve_data(self):
         saved = save_results(self.result, {})

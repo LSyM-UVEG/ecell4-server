@@ -3,6 +3,7 @@
 #include <iostream>
 #include <sstream>
 #include <regex>
+#include <vector>
 
 
 namespace ecell4
@@ -53,23 +54,32 @@ get_dimension_from_model(const Species& species, const std::shared_ptr<Model>& m
 #ifdef WITH_HDF5
 void save_version_information(H5::H5Location* root, const std::string& version)
 {
-    if (version.size() > 32)
+    if (version.size() > 4095)
     {
-        throw IllegalArgument("Version info must be shorter than 32 characters.");
+        throw IllegalArgument("Version info must be shorter than 4096 characters.");
     }
     using namespace H5;
+    const auto width = std::max<std::size_t>(32, version.size() + 1);
+    std::vector<char> record(width, '\0');
+    std::copy(version.begin(), version.end(), record.begin());
     std::unique_ptr<DataSet> dataset(
-        new DataSet(root->createDataSet("version", H5::StrType(H5::PredType::C_S1, 32), H5::DataSpace(H5S_SCALAR))));
-    dataset->write(version.c_str(), dataset->getDataType());
+        new DataSet(root->createDataSet("version", H5::StrType(H5::PredType::C_S1,
+            width), H5::DataSpace(H5S_SCALAR))));
+    dataset->write(record.data(), dataset->getDataType());
 }
 
 std::string load_version_information(const H5::H5Location& root)
 {
     using namespace H5;
-    char buf[32];
     const DataSet dataset(DataSet(root.openDataSet("version")));
-    dataset.read(buf, dataset.getDataType());
-    return std::string(buf);
+    const auto type = dataset.getDataType();
+    if (type.getClass() != H5T_STRING || H5Tis_variable_str(type.getId()) != 0 || type.getSize() > 4096)
+        throw IllegalArgument("Unsupported HDF5 version string type or size");
+    // Read legacy 32-byte records and longer local build identifiers. Reserve
+    // our own terminator even when an old record filled all 32 bytes.
+    std::vector<char> buf(type.getSize() + 1, '\0');
+    dataset.read(buf.data(), type);
+    return std::string(buf.data());
 }
 #endif
 
@@ -128,7 +138,9 @@ VersionInformation parse_version_information(const std::string& version)
 {
     using namespace std;
 
-    regex reg("^([^-\\.]+-[^-\\.]+-)([0123456789]+)\\.([0123456789]+)(\\.[0123456789]+|)(a[0123456789]+|b[0123456789]+|rc[0123456789]+|c[0123456789]+|)(\\.dev[0123456789]+|)$");
+    // Local PEP 440 build labels do not change the HDF5 schema version.
+    // Exact checkpoint compatibility is checked separately against the full build.
+    regex reg("^([^-\\.]+-[^-\\.]+-)([0123456789]+)\\.([0123456789]+)(\\.[0123456789]+|)(a[0123456789]+|b[0123456789]+|rc[0123456789]+|c[0123456789]+|)(\\.dev[0123456789]+|)(\\+[A-Za-z0-9]+([._-][A-Za-z0-9]+)*)?$");
     smatch result;
     if (!regex_match(version, result, reg))
     {

@@ -29,6 +29,12 @@ void GSLRandomNumberGenerator::load(const H5::H5Location& root)
     using namespace H5;
 
     const DataSet dataset(DataSet(root.openDataSet("rng")));
+    const DataSpace saved_space(dataset.getSpace());
+    if (saved_space.getSimpleExtentNdims() != 1 ||
+        saved_space.getSimpleExtentNpoints() != static_cast<hssize_t>(gsl_rng_size(rng_.get())) ||
+        dataset.getDataType().getClass() != H5T_OPAQUE || dataset.getDataType().getSize() != 1) {
+        throw std::invalid_argument("RNG dataset does not match the native state buffer");
+    }
     // size_t bufsize(gsl_rng_size(rng_.get()));
     std::unique_ptr<DataType> optype(new DataType(H5T_OPAQUE, 1));
     optype->setTag("GSLRandomNumberGenerator state type");

@@ -20,6 +20,17 @@
 #include "OneToManyMap.hpp"
 #include "SpatiocyteReactions.hpp"
 #include "Voxel.hpp"
+#include "SurfaceStencil.hpp"
+#include "BulkCompute.hpp"
+#ifdef ECELL4_LSYM_RUNTIME
+#include <lsym/profiling/RuntimeProfile.hpp>
+#endif
+#ifdef ECELL4_CUDA
+#include <lsym/cuda/CudaRuntime.hpp>
+#endif
+#ifdef ECELL4_THREADS
+#include <lsym/threads/SurfaceNeighbors.hpp>
+#endif
 
 namespace ecell4
 {
@@ -39,6 +50,51 @@ struct MoleculeInfo
 class SpatiocyteWorld : public WorldInterface
 {
 public:
+    const BulkMode bulk_mode=bulk_mode_from_environment();
+    Voxel select_volume_neighbor(const std::shared_ptr<VoxelSpaceBase>& space,
+                                  Integer source,const VolumeRow& row) {
+        const Voxel neighbor(space,row[rng()->uniform_int(0,11)]);
+        if (const auto connected=interfaces_.find(neighbor)) {
+            if(connected->empty()) return Voxel(space,source);
+            return connected->at(rng()->uniform_int(0,connected->size()-1));
+        }
+        return neighbor;
+    }
+    Voxel select_surface_neighbor(const std::shared_ptr<VoxelSpaceBase>& space,
+                                  Integer source, SurfaceMask mask) {
+        const unsigned count = surface_neighbor_count(mask);
+        if (!count) return Voxel(space, source);
+        unsigned selected = static_cast<unsigned>(rng()->uniform_int(0, count - 1));
+        Integer direction = 0;
+        for (; direction < 12; ++direction) {
+            if (mask & (SurfaceMask(1) << direction)) {
+                if (!selected) break;
+                --selected;
+            }
+        }
+        const Voxel neighbor(space, space->get_neighbor(source, direction));
+        if (const auto neighbors = interfaces_.find(neighbor)) {
+            if (neighbors->empty()) return Voxel(space, source);
+            return neighbors->at(rng()->uniform_int(0, neighbors->size() - 1));
+        }
+        return neighbor;
+    }
+#ifdef ECELL4_THREADS
+    lsym::ThreadRuntime thread_runtime;
+    void set_num_threads(unsigned count) { thread_runtime.set_count(count); }
+    unsigned num_threads() const { return thread_runtime.count(); }
+#endif
+#ifdef ECELL4_CUDA
+    lsym::CudaRuntime cuda_runtime;
+    void set_cuda_mode(const std::string& mode) { cuda_runtime.set_mode(mode); }
+    std::map<std::string,std::string> cuda_status() const { return cuda_runtime.status(); }
+#endif
+#ifdef ECELL4_LSYM_RUNTIME
+    lsym::RuntimeProfile runtime_profile;
+    void enable_profiling(bool enabled) { runtime_profile.enabled = enabled; }
+    void reset_profile() { runtime_profile.reset(); }
+    std::map<std::string, double> profile() const { return runtime_profile.report(); }
+#endif
     typedef LatticeSpaceVectorImpl default_root_type;
 
     typedef VoxelSpaceBase::coordinate_id_pair_type coordinate_id_pair_type;
@@ -484,23 +540,29 @@ public:
         const MoleculeInfo minfo(get_molecule_info(species));
 
         const auto target_space = voxel.space.lock();
+        if (!target_space) throw NotSupported("Expired destination space");
+        if (!target_space->has_species(species))
+            target_space->make_molecular_type(species, minfo.loc);
         for (const auto &space : spaces_)
         {
             if (space->has_voxel(pid))
             {
                 if (space != target_space)
                 {
-                    space->remove_voxel(pid);
+                    // Validate/place the destination first. A rejected update
+                    // must not erase the existing particle in another space.
+                    target_space->update_voxel(pid, species, voxel.coordinate);
+                    if (!space->remove_voxel(pid)) {
+                        target_space->remove_voxel(pid);
+                        throw NotSupported("Failed to remove the source of a cross-space update");
+                    }
+                    return false;
                 }
                 return target_space->update_voxel(pid, species,
                                                   voxel.coordinate);
             }
         }
 
-        if (!target_space->has_species(species))
-        {
-            target_space->make_molecular_type(species, minfo.loc);
-        }
         return target_space->update_voxel(pid, species, voxel.coordinate);
     }
 
@@ -531,6 +593,9 @@ public:
     bool move(const Voxel &src, const Voxel &dst,
               const std::size_t candidate = 0)
     {
+#ifdef ECELL4_LSYM_RUNTIME
+        lsym::RuntimeProfile::Scope move_scope(runtime_profile, lsym::RuntimeProfile::Move);
+#endif
         // if they share the ownership (or both are empty), then we can move it.
         // owner_before compares not only the number of owners, but also the
         // address itself.
@@ -784,6 +849,7 @@ public:
 
     void bind_to(std::shared_ptr<Model> model)
     {
+        if (model_.lock().get() != model.get()) molecule_info_cache_.clear();
         if (std::shared_ptr<Model> bound_model = model_.lock())
         {
             if (bound_model.get() != model.get())
@@ -813,6 +879,10 @@ public:
 
     Shape::dimension_kind get_dimension(const Species &species)
     {
+        // Dimension has no per-call overrides. Avoid copying MoleculeInfo and
+        // probing D/radius/location attributes for every neighboring voxel.
+        const auto found = molecule_info_cache_.find(species);
+        if (found != molecule_info_cache_.end()) return found->second.dimension;
         return get_molecule_info(species).dimension;
     }
 

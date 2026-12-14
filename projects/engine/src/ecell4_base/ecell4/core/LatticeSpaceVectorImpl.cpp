@@ -27,6 +27,7 @@ LatticeSpaceVectorImpl::~LatticeSpaceVectorImpl() {}
 
 void LatticeSpaceVectorImpl::initialize_voxels(const bool is_periodic)
 {
+    invalidate_cuda();
     const coordinate_type voxel_size(col_size_ * row_size_ * layer_size_);
     // std::cout << "voxel_size = " << voxel_size << std::endl;
 
@@ -295,6 +296,8 @@ bool LatticeSpaceVectorImpl::remove_voxel(const ParticleID &pid)
                 return false;
             }
 
+            note_cuda_change(coord);
+
             voxels_.at(coord) = vp->location();
 
             vp->location()->add_voxel(
@@ -312,6 +315,7 @@ bool LatticeSpaceVectorImpl::remove_voxel(const coordinate_type &coord)
     {
         if (vp->remove_voxel_if_exists(coord))
         {
+            note_cuda_change(coord);
             voxels_.at(coord) = location_ptr;
             location_ptr->add_voxel(
                 coordinate_id_pair_type(ParticleID(), coord));
@@ -382,9 +386,11 @@ LatticeSpaceVectorImpl::move_(coordinate_type from, coordinate_type to,
     }
 
     from_vp->replace_voxel(from, to, candidate);
+    note_cuda_change(from);
     voxels_.at(from) = to_vp;
 
     to_vp->replace_voxel(to, from);
+    note_cuda_change(to);
     voxels_.at(to) = from_vp;
 
     return std::pair<coordinate_type, bool>(to, true);
@@ -423,10 +429,12 @@ LatticeSpaceVectorImpl::move_(coordinate_id_pair_type &info, coordinate_type to)
     }
 
     info.coordinate = to;
+    note_cuda_change(from);
     voxels_.at(from) = to_vp;
 
     // to_vp->replace_voxel(to, coordinate_id_pair_type(ParticleID(), from));
     to_vp->replace_voxel(to, from);
+    note_cuda_change(to);
     voxels_.at(to) = from_vp;
 
     return std::pair<coordinate_type, bool>(to, true);
@@ -451,24 +459,35 @@ bool LatticeSpaceVectorImpl::update_voxel(const ParticleID &pid,
         find_voxel_pool(species)); // XXX: need MoleculeInfo
     std::shared_ptr<VoxelPool> dest_vp(get_voxel_pool_at(to_coord));
 
-    if (dest_vp != new_vp->location())
+    const coordinate_type from_coord(pid != ParticleID() ? get_coord(pid) : -1);
+    const auto old_vp = from_coord != -1 ? voxels_.at(from_coord) : std::shared_ptr<VoxelPool>();
+    const auto old_location = old_vp ? old_vp->location() : std::shared_ptr<VoxelPool>();
+    if (from_coord == to_coord && old_vp == new_vp) return false;
+    const auto available = from_coord == to_coord ? old_location : dest_vp;
+
+    if (available != new_vp->location())
     {
         throw NotSupported("Mismatch in the location. Failed to place '" +
                            new_vp->species().serial() + "' to '" +
                            dest_vp->species().serial() + "'.");
     }
 
-    const coordinate_type from_coord(pid != ParticleID() ? get_coord(pid) : -1);
     if (from_coord != -1)
     {
-        // move
-        voxels_.at(from_coord)->remove_voxel_if_exists(from_coord);
-
-        // XXX: use location?
-        dest_vp->replace_voxel(to_coord, from_coord);
-        voxels_.at(from_coord) = dest_vp;
+        old_vp->remove_voxel_if_exists(from_coord);
+        if (from_coord != to_coord) {
+            if (old_location == dest_vp)
+                dest_vp->replace_voxel(to_coord, from_coord);
+            else {
+                dest_vp->remove_voxel_if_exists(to_coord);
+                old_location->add_voxel(coordinate_id_pair_type(ParticleID(), from_coord));
+            }
+        }
+        note_cuda_change(from_coord);
+        voxels_.at(from_coord) = old_location;
 
         new_vp->add_voxel(coordinate_id_pair_type(pid, to_coord));
+        note_cuda_change(to_coord);
         voxels_.at(to_coord) = new_vp;
         return false;
     }
@@ -477,6 +496,7 @@ bool LatticeSpaceVectorImpl::update_voxel(const ParticleID &pid,
     dest_vp->remove_voxel_if_exists(to_coord);
 
     new_vp->add_voxel(coordinate_id_pair_type(pid, to_coord));
+    note_cuda_change(to_coord);
     voxels_.at(to_coord) = new_vp;
     return true;
 }
@@ -492,6 +512,7 @@ bool LatticeSpaceVectorImpl::add_voxel(const Species &sp, const ParticleID &pid,
 
     location->remove_voxel_if_exists(coordinate);
     vpool->add_voxel(coordinate_id_pair_type(pid, coordinate));
+    note_cuda_change(coordinate);
     voxels_.at(coordinate) = vpool;
 
     return true;
@@ -518,6 +539,7 @@ bool LatticeSpaceVectorImpl::add_voxels(
         const coordinate_type coord(voxel.second);
         get_voxel_pool_at(coord)->remove_voxel_if_exists(coord);
         mtb->add_voxel(coordinate_id_pair_type(pid, coord));
+        note_cuda_change(coord);
         voxels_.at(coord) = mtb;
     }
     return true;

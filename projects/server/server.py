@@ -97,6 +97,7 @@ class SimulationRequest(BaseModel):
 
 
 class SimulationResponse(BaseModel):
+    execution: dict[str, Any] | None = None
     species_names: list[str]
     timeseries: list[list[list[float]]]
     positions_history: list[dict[str, list[list[float]]]] | None = None
@@ -330,8 +331,12 @@ def health():
 
 @app.get("/version")
 def engine_version():
+    gpu = "metal" if sys.platform == "darwin" else "cuda"
+    library = {"darwin": "liblsym_resident.dylib", "win32": "lsym_resident.dll"}.get(sys.platform, "liblsym_resident.so")
+    available = Path(os.environ.get("LSYM_RESIDENT_LIBRARY", Path(__file__).with_name(library))).is_file()
     return {
-        "release": "20261210-workspace-storage",
+        "release": "20261214-filament-native",
+        "spatiocyte_executors": ["auto", "cpu", "threads", gpu, "native"] if available else ["native"],
         "built_at": ENGINE_BUILT_AT,
         "capabilities": ["progress-stream", "initial-frame", "units-v1", "frame-time-continuation", "rng-state-v1", "checkpoints-v1", "exact-checkpoints-v1", "live-results-v1", "spatial-regions-v1", "world-sampling-v1", "structure-sites-v1", "curved-filament-v1", "filament-path-v1", "saved-results-v1"],
         "ecell4": version("ecell4"),

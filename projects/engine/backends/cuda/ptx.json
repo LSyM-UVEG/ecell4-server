@@ -1,0 +1,7 @@
+{
+  "source_sha256": "5f78227578f464022bd96abf74ee44b642096eeed378e53cb6996fb0f7797b1d",
+  "header_sha256": "3c29677ac061653c279876803c2f7ea18da411d610d5a6222b01d725463514b4",
+  "compiler": "nvcc: NVIDIA (R) Cuda compiler driver\nCopyright (c) 2005-2025 NVIDIA Corporation\nBuilt on Wed_Jan_15_19:38:46_Pacific_Standard_Time_2025\nCuda compilation tools, release 12.8, V12.8.61\nBuild cuda_12.8.r12.8/compiler.35404655_0\n",
+  "architecture": "compute_52",
+  "arithmetic": "integer coordinates; IEEE double reaction thresholds with explicit round-to-nearest multiplies/adds; no FMA or fast math"
+}

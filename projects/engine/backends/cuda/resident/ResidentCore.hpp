@@ -1,0 +1,296 @@
+#pragma once
+// Flat, explicit reaction-diffusion state. Shared physics, independent executors.
+// No PBD forces, relaxation, hardware-winner arbitration or resampled conflicts.
+#include <stdint.h>
+#include <math.h>
+#include <limits.h>
+#ifdef __CUDACC__
+#define RH __host__ __device__
+#else
+#define RH
+#endif
+namespace resident {
+constexpr int MAX_SP=32, MAX_RR=64;
+struct Species { int location, dimension, structure, recruits; double dt, alpha; };
+struct Rule { int order,a,b,p,q,pad; double k, probability; };
+struct Model { int sites, species, rules, capacity; Species sp[MAX_SP]; Rule rr[MAX_RR]; };
+struct Particle { int site, species; uint64_t id; };
+struct Attempt { int source,target,pending,span; uint64_t id; double draw; };
+struct State {
+    uint64_t seed,event; double time,end,alpha;
+    int high,selected,partial,done,error,rounds;
+    int counts[MAX_SP],active[MAX_SP]; double next[MAX_SP];
+};
+using Ticket=unsigned long long;
+struct View { Model* m; State* s; Particle* p; int* owner; int* neighbors; Ticket* locks; Attempt* a; uint32_t* masks; int* active; const uint16_t* surface; };
+
+// Philox4x32-10, Random123 algorithm; counter = event, attempt, draw block.
+// Logical identities, never CUDA lane / std::thread identity, address randomness.
+struct Random {
+    uint64_t seed,event; uint32_t attempt,draw,words[4];
+    RH Random(uint64_t seed_,uint64_t event_,uint32_t attempt_):seed(seed_),event(event_),attempt(attempt_),draw(0) {}
+    RH uint32_t next() {
+        if (!(draw&3)) {
+            uint32_t c0=uint32_t(event),c1=uint32_t(event>>32),c2=attempt,c3=draw/4;
+            uint32_t k0=uint32_t(seed),k1=uint32_t(seed>>32);
+            for(int r=0;r<10;++r) {
+                uint64_t a=uint64_t(0xD2511F53u)*c0,b=uint64_t(0xCD9E8D57u)*c2;
+                uint32_t n0=uint32_t(b>>32)^c1^k0,n2=uint32_t(a>>32)^c3^k1;
+                c0=n0;c1=uint32_t(b);c2=n2;c3=uint32_t(a);
+                k0+=0x9E3779B9u;k1+=0xBB67AE85u;
+            }
+            words[0]=c0;words[1]=c1;words[2]=c2;words[3]=c3;
+        }
+        return words[(draw++)&3];
+    }
+    RH double uniform() { uint32_t a=next()>>5,b=next()>>6; return (double(a)*67108864.0+b)/9007199254740992.0; }
+    RH int index(int n) { uint32_t bound=uint32_t(n),threshold=uint32_t(-bound)%bound,x; do{x=next();}while(x<threshold);return int(x%bound); }
+};
+RH inline int species_at(const View& v,int site) { int i=v.owner[site];return i<0?-i-1:v.p[i].species; }
+RH inline int location_at(const View& v,int site) { return v.m->sp[species_at(v,site)].location; }
+
+// GPU scratch index. Each group covers eight consecutive membership words.
+// The extra row tracks holes below high. Never use append order to select
+// a molecule or a vacancy: the scalar contract orders both by slot.
+constexpr int GROUP_WORDS=8;
+RH inline int words_for(int slots){return (slots+31)/32;}
+RH inline int groups_for(int slots){return (words_for(slots)+GROUP_WORDS-1)/GROUP_WORDS;}
+RH inline uint32_t* bitmap(const View& v,int sp){
+    return v.masks+sp*words_for(v.m->capacity);
+}
+RH inline uint32_t* totals(const View& v,int sp){
+    return bitmap(v,v.m->species+1)+sp*groups_for(v.m->capacity);
+}
+#ifdef __CUDACC__
+__device__ inline void index_change(const View& v,int sp,int i,bool add){
+    uint32_t* bits=bitmap(v,sp)+i/32;
+    uint32_t* count=totals(v,sp)+i/(32*GROUP_WORDS);
+    const uint32_t mask=1u<<(i%32);
+    // Distinct reservations can update different bits in the same word.
+    // Only the serial controller reads the index, after all commits finish.
+    if(v.s->selected<0){
+        if(add){*bits|=mask;++*count;}else{*bits&=~mask;--*count;}
+        if(sp<v.m->species)v.s->counts[sp]+=add?1:-1;
+    }else{
+        if(add)atomicOr(bits,mask);else atomicAnd(bits,~mask);
+        atomicAdd(count,add?1u:~0u);
+        if(sp<v.m->species)atomicAdd(v.s->counts+sp,add?1:-1);
+    }
+}
+__device__ inline int slot_by_rank(const View& v,int sp,int pick){
+    const uint32_t* group=totals(v,sp);
+    const int n=groups_for(v.s->high);
+    for(int g=0;g<n;++g){
+        const int size=group[g];
+        if(pick>=size){pick-=size;continue;}
+        const uint32_t* masks=bitmap(v,sp);
+        for(int w=g*GROUP_WORDS;w<(g+1)*GROUP_WORDS && w<words_for(v.s->high);++w){
+            uint32_t bits=masks[w];
+            int count=__popc(bits);
+            if(pick>=count){pick-=count;continue;}
+            while(pick-->0)bits&=bits-1;
+            return w*32+__ffs(bits)-1;
+        }
+        break;
+    }
+    return -1;
+}
+#endif
+RH inline void clear(const View& v,int site) {
+    int i=v.owner[site],sp=species_at(v,site);
+    if(i>=0){
+        v.p[i].species=-1;
+#ifdef __CUDA_ARCH__
+        index_change(v,sp,i,false);
+        index_change(v,v.m->species,i,true);
+#else
+        if(v.s->selected<0)--v.s->counts[sp];
+#endif
+    }
+    v.owner[site]=-v.m->sp[sp].location-1;
+}
+RH inline void product(const View& v,int slot,int sp,int site,uint64_t id) {
+    v.p[slot]={site,sp,id};v.owner[site]=slot;
+#ifdef __CUDA_ARCH__
+    index_change(v,v.m->species,slot,false);
+    index_change(v,sp,slot,true);
+#else
+    if(v.s->selected<0)++v.s->counts[sp];
+#endif
+}
+RH inline int empty_slot(const View& v) {
+#ifdef __CUDA_ARCH__
+    const int hole=slot_by_rank(v,v.m->species,0);
+    if(hole>=0)return hole;
+#else
+    for(int i=0;i<v.s->high;++i) if(v.p[i].species<0) return i;
+#endif
+    if(v.s->high>=v.m->capacity){v.s->error=2;return -1;}
+#ifdef __CUDA_ARCH__
+    const int i=v.s->high;
+    if(!(i%32))for(int sp=0;sp<=v.m->species;++sp){
+        bitmap(v,sp)[i/32]=0;
+        if(!(i%(32*GROUP_WORDS)))totals(v,sp)[i/(32*GROUP_WORDS)]=0;
+    }
+    index_change(v,v.m->species,i,true);
+#endif
+    return v.s->high++;
+}
+RH inline void recount(const View& v) {
+    for(int s=0;s<v.m->species;++s) v.s->counts[s]=0;
+    for(int i=0;i<v.s->high;++i) if(v.p[i].species>=0) ++v.s->counts[v.p[i].species];
+}
+RH inline void register_species(const View& v){for(int sp=0;sp<v.m->species;++sp)if(!v.s->active[sp]&&v.s->counts[sp]){v.s->active[sp]=1;v.s->next[sp]=v.s->time+v.m->sp[sp].dt;}}
+RH inline int neighbor_location(const View& v,int site,int loc,Random& rng) {
+    int candidates[12],n=0;
+    for(int d=0;d<12;++d){int t=v.neighbors[site*12+d];if(t!=site&&species_at(v,t)==loc)candidates[n++]=t;}
+    return n?candidates[rng.index(n)]:-1;
+}
+RH inline bool fits_after_clear(const View& v,int sp,int site) { return v.m->sp[sp].location==location_at(v,site); }
+RH inline int bit_count(uint32_t x){
+#ifdef __CUDA_ARCH__
+    return __popc(x);
+#else
+    x=x-((x>>1)&0x55555555u);x=(x&0x33333333u)+((x>>2)&0x33333333u);return int((((x+(x>>4))&0x0f0f0f0fu)*0x01010101u)>>24);
+#endif
+}
+
+RH inline void unimolecular(const View& v,const Rule& r,Random& rng) {
+    if(!v.s->counts[r.a])return;
+    int pick=rng.index(v.s->counts[r.a]),i=-1;
+#ifdef __CUDA_ARCH__
+    i=slot_by_rank(v,r.a,pick);
+#else
+    for(int j=0;j<v.s->high;++j)if(v.p[j].species==r.a&&!pick--){i=j;break;}
+#endif
+    if(i<0){v.s->error=3;return;}
+    int src=v.p[i].site;
+    uint64_t id=(v.s->event<<32)|1;
+    if(r.p<0){clear(v,src);return;}
+    if(r.q<0){
+        if(fits_after_clear(v,r.p,src)){clear(v,src);product(v,i,r.p,src,id);}
+        else {int dst=neighbor_location(v,src,v.m->sp[r.p].location,rng);if(dst>=0){clear(v,src);product(v,i,r.p,dst,id);}}
+        return;
+    }
+    int p=r.p,q=r.q,dst=-1;
+    for(int pass=0;pass<2;++pass){
+        if(fits_after_clear(v,p,src))dst=neighbor_location(v,src,v.m->sp[q].location,rng);
+        if(dst>=0)break;
+        int t=p;p=q;q=t;
+    }
+    if(dst<0)return;
+    int j=empty_slot(v);if(j<0)return;
+    clear(v,src);product(v,i,p,src,id);product(v,j,q,dst,id+1);
+}
+RH inline void bimolecular(const View& v,int slot,int src,int dst,const Rule& rule) {
+    const int p=rule.p;
+    if(rule.q>=0){
+        // A(3D) + B(2D) -> 2 B(2D). Only a volume walker can hit
+        // the other dimension. The bound B and the vacant neighbor
+        // must both be available before changing either reactant.
+        int bound=v.owner[dst];
+        if(bound<0 || species_at(v,dst)!=p)return;
+        // The high bit separates the placement draw from the walk stream
+        // (slots < 10^8) and the controller (0xffffffff).
+        Random rng(v.s->seed,v.s->event,uint32_t(slot)|0x80000000u);
+        int adjacent=neighbor_location(v,dst,v.m->sp[p].location,rng);
+        if(adjacent<0)return;
+        clear(v,src);clear(v,dst);
+        product(v,bound,p,dst,(v.s->event<<32)|uint64_t(bound+1));
+        product(v,slot,p,adjacent,(v.s->event<<32)|uint64_t(slot+1));
+        return;
+    }
+    if(p<0){clear(v,src);clear(v,dst);return;}
+    int location=v.m->sp[p].location;
+    int s0=species_at(v,src),s1=species_at(v,dst),out=-1;
+    if(s1==location || v.m->sp[s1].location==location)out=dst;
+    else if(s0==location || v.m->sp[s0].location==location)out=src;
+    if(out<0)return;
+    // Product pools are mobile only. Structures serve as support, not particles.
+    if(s0!=location || out!=src)clear(v,src);
+    if(s1!=location || out!=dst)clear(v,dst);
+    product(v,slot,p,out,(v.s->event<<32)|uint64_t(slot+1));
+}
+RH inline void initialize_attempt(const View& v,int i) {
+    Attempt& a=v.a[i];a.pending=0;
+    if(v.p[i].species!=v.s->selected)return;
+    a.source=v.p[i].site;a.id=v.p[i].id;a.pending=1;
+    Random rng(v.s->seed,v.s->event,uint32_t(i));
+    a.target=a.source;a.draw=0;a.span=2;
+    const Species& walker=v.m->sp[v.s->selected];
+    if(walker.dimension==3){
+        int d=rng.index(12);
+        a.target=v.neighbors[a.source*12+d];
+        // Reserve the entire read set on possible recruitment contacts.
+        // Use immutable geometry only: the occupant can change on retry.
+        if(walker.recruits && (!v.surface || (v.surface[a.source]&(1u<<d))))a.span=14;
+    }
+    else if(v.surface){
+        uint32_t bits=v.surface[a.source];int n=bit_count(bits);
+        if(n){int pick=rng.index(n);for(int d=0;d<12;++d)if((bits&(1u<<d))&&!pick--){a.target=v.neighbors[a.source*12+d];break;}}
+    }else a.span=13;
+    // This attempt owns a counter-addressed random stream. Preparing the draw
+    // consumes precisely the same words after index(), including rejection.
+    // Unused draws cannot advance another attempt or the event controller.
+    if(v.m->sp[v.s->selected].dimension==3||v.surface)a.draw=rng.uniform();
+}
+RH inline int footprint(const View& v,int i,int d) {
+    const Attempt& a=v.a[i];
+    if(!d)return a.source;
+    if(a.span==13)return v.neighbors[a.source*12+d-1];
+    return d==1?a.target:v.neighbors[a.target*12+d-2];
+}
+RH inline void apply_attempt(const View& v,int i) {
+    const Attempt& a=v.a[i];
+    if(v.p[i].id!=a.id || v.p[i].species!=v.s->selected)return;
+    int src=a.source,dst=a.target;
+    double draw=a.draw;
+    if(a.span==13) {
+        Random rng(v.s->seed,v.s->event,uint32_t(i));
+        int candidates[12],n=0;
+        for(int d=0;d<12;++d){int t=v.neighbors[src*12+d];if(v.m->sp[species_at(v,t)].dimension<=2)candidates[n++]=t;}
+        if(!n)return;
+        dst=candidates[rng.index(n)];
+        draw=rng.uniform();
+    }
+    if(src==dst)return;
+    int a_sp=v.s->selected,b_sp=species_at(v,dst);
+    if(b_sp==v.m->sp[a_sp].location){
+        if(draw<=v.s->alpha){v.owner[src]=-b_sp-1;v.owner[dst]=i;v.p[i].site=dst;}
+        return;
+    }
+    double acc=0;
+    for(int j=0;j<v.m->rules;++j){const Rule& r=v.m->rr[j];
+        if(r.order!=2 || !((r.a==a_sp&&r.b==b_sp)||(r.a==b_sp&&r.b==a_sp)))continue;
+        acc+=r.probability*v.s->alpha;
+        if(acc>=draw){bimolecular(v,i,src,dst,r);return;}
+    }
+}
+// Controller executes on the CPU owner or GPU lane zero. Actual reaction
+// application remains on that executor; no event or neighbor round trips.
+RH inline void select_event(const View& v) {
+    State& s=*v.s;const Model& m=*v.m;s.selected=-1;
+    if(s.error || s.event>=0xffffffffULL){s.error=s.error?s.error:4;s.done=1;return;}
+    ++s.event;
+    Random rng(s.seed,s.event,0xffffffffu);
+    if(s.partial<0){
+        int step=-1;double t=INFINITY;
+        for(int p=0;p<m.species;++p)if(s.next[p]<t){step=p;t=s.next[p];}
+        double total=0;for(int r=0;r<m.rules;++r)if(m.rr[r].order==1)total+=m.rr[r].k*s.counts[m.rr[r].a];
+        double reaction=total>0?s.time-log(1-rng.uniform())/total:INFINITY;
+        if(reaction<t&&reaction<=s.end){
+            s.time=reaction;double x=rng.uniform()*total,acc=0;
+            for(int r=0;r<m.rules;++r)if(m.rr[r].order==1){acc+=m.rr[r].k*s.counts[m.rr[r].a];if(x<acc){unimolecular(v,m.rr[r],rng);break;}}
+            register_species(v);return;
+        }
+        if(step>=0 && t<=s.end){s.time=t;s.selected=step;s.alpha=m.sp[step].alpha;s.next[step]+=m.sp[step].dt;return;}
+        s.time=s.end;s.partial=0;
+    }
+    while(s.partial<m.species){int p=s.partial++;double dt=m.sp[p].dt;
+        if(s.active[p]&&isfinite(dt)&&dt>0){double fraction=(s.end-(s.next[p]-dt))/dt;
+            if(fraction>0){s.selected=p;s.alpha=m.sp[p].alpha*fraction;return;}}
+    }
+    s.time=s.end;s.partial=-1;s.done=1;
+    for(int p=0;p<m.species;++p)s.next[p]=s.active[p]?s.end+m.sp[p].dt:INFINITY;
+}
+}

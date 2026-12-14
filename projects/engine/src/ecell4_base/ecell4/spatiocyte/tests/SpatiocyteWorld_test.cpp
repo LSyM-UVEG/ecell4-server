@@ -252,4 +252,33 @@ BOOST_AUTO_TEST_CASE(SpatiocyteWorld_offlattice)
     BOOST_CHECK(world.check_neighbor(voxel, ""));
 }
 
+BOOST_AUTO_TEST_CASE(CrossSpaceUpdatePreservesSourceOnRejection)
+{
+    const Species membrane("M", voxel_radius, 0.0);
+    const Species a("A", voxel_radius, 0.0, "M");
+    const Species b("B", voxel_radius, 0.0);
+    for (const auto& species : {membrane,a,b}) model->add_species_attribute(species);
+    world.add_space(OffLattice(voxel_radius, {Real3(2e-7,2e-7,2e-7)}).generate_space(membrane));
+    BOOST_REQUIRE(world.add_molecules(a,1));
+    const auto item = world.list_voxels_exact(a).at(0);
+    const auto origin = item.voxel;
+    const auto other = origin.space.lock();
+    const boost::optional<ParticleID> pid(item.pid);
+    const auto dest = world.get_voxel_nearby(Real3(8e-7,8e-7,8e-7));
+    const auto blocker = world.new_particle(b,dest);
+    BOOST_REQUIRE(blocker);
+    BOOST_CHECK_THROW(world.update_voxel(*pid,b,dest),NotSupported);
+    BOOST_CHECK(other->has_voxel(*pid));
+    BOOST_CHECK_EQUAL(world.num_particles(a),1);
+    BOOST_CHECK_EQUAL(world.num_particles(b),1);
+    BOOST_REQUIRE(world.remove_particle(*blocker));
+    BOOST_CHECK(!world.update_voxel(*pid,b,dest));
+    BOOST_CHECK(!other->has_voxel(*pid));
+    BOOST_CHECK_EQUAL(world.get_voxel_at(dest).first,*pid);
+    BOOST_CHECK_EQUAL(other->get_voxel_pool_at(0)->species(),membrane);
+    BOOST_CHECK_EQUAL(world.num_particles(a),0);
+    BOOST_CHECK_EQUAL(world.num_particles(b),1);
+    BOOST_CHECK(world.new_particle(a,origin));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

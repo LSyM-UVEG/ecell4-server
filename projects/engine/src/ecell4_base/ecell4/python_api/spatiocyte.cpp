@@ -84,6 +84,19 @@ static inline void define_spatiocyte_world(py::module &m)
     py::class_<SpatiocyteWorld, ecell4::WorldInterface,
                PyWorldImpl<SpatiocyteWorld>, std::shared_ptr<SpatiocyteWorld>>
         world(m, "SpatiocyteWorld");
+#ifdef ECELL4_CUDA
+    world.def("set_cuda_mode", &SpatiocyteWorld::set_cuda_mode)
+        .def("cuda_status", &SpatiocyteWorld::cuda_status);
+#endif
+#ifdef ECELL4_THREADS
+    world.def("set_num_threads", &SpatiocyteWorld::set_num_threads)
+        .def("num_threads", &SpatiocyteWorld::num_threads);
+#endif
+#ifdef ECELL4_LSYM_RUNTIME
+    world.def("enable_profiling", &SpatiocyteWorld::enable_profiling)
+        .def("reset_profile", &SpatiocyteWorld::reset_profile)
+        .def("profile", &SpatiocyteWorld::profile);
+#endif
     world
         .def(py::init<const Real3 &>(),
              py::arg("edge_lengths") = Real3(1.0, 1.0, 1.0))

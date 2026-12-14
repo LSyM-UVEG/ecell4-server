@@ -10,7 +10,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
-from deploy_engines import ARTIFACTS, release_files
+from deploy_engines import ARTIFACTS, VARIANT_ARTIFACTS, VARIANT_BACKENDS, FILES, release_files
 
 spec = importlib.util.spec_from_file_location('import_macos_engine', ROOT / 'scripts/import_macos_engine.py')
 importer = importlib.util.module_from_spec(spec)
@@ -18,6 +18,43 @@ spec.loader.exec_module(importer)
 
 
 class DistributionTests(unittest.TestCase):
+    def test_variant_publication_rejects_mislabeled_or_corrupted_files(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            sources = {'server.py': 'same-source'}
+            def binary(name):
+                data = name.encode()
+                (folder / name).write_bytes(data)
+                return dict(filename=name, size=len(data), sha256=hashlib.sha256(data).hexdigest())
+            release = {'runtime_source_sha256': sources,
+                       'artifacts': {key: binary(ARTIFACTS[key]) for key in ('windows', 'linux')},
+                       'variants': {variant: {platform: {**binary(names[platform]),
+                           'backend': VARIANT_BACKENDS[variant], 'versions': {'ecell4_base': variant},
+                           'runtime_source_sha256': sources} for platform in ('windows', 'linux')}
+                           for variant, names in VARIANT_ARTIFACTS.items()}}
+            path = folder / 'engine-release.json'
+            path.write_text(json.dumps(release))
+            files = release_files(folder)
+            self.assertEqual(len(files), 9)
+            self.assertEqual(list(files)[-1], 'engine-release.json')
+            self.assertTrue(set(files) <= set(FILES), 'Editor publisher must exclude every engine file')
+            for change in ({'filename': '../wrong'}, {'backend': 'canonical'},
+                           {'versions': {}}, {'runtime_source_sha256': {}}, {'sha256': 'wrong'}):
+                modified = copy.deepcopy(release)
+                modified['variants']['cuda']['windows'].update(change)
+                path.write_text(json.dumps(modified))
+                with self.assertRaises(RuntimeError):
+                    release_files(folder)
+            modified = copy.deepcopy(release)
+            modified['variants']['cuda']['macos-arm64'] = {}
+            path.write_text(json.dumps(modified))
+            with self.assertRaises(ValueError):
+                release_files(folder)
+            path.write_text(json.dumps(release))
+            (folder / VARIANT_ARTIFACTS['threads']['linux']).write_bytes(b'corrupted')
+            with self.assertRaises(RuntimeError):
+                release_files(folder)
+
     def test_release_accepts_optional_mac_and_rejects_mismatch(self):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)
@@ -111,6 +148,30 @@ class DistributionTests(unittest.TestCase):
             report['checks'].append('verify_saved_results_http')
             (folder / 'report.json').write_text(json.dumps(report))
             self.assertEqual(importer.validate(folder, storage_release)[0], 'macos-arm64')
+            # A CUDA default alias must not make canonical Mac builds
+            # impossible to import, or allow a CPU-only check to prove Metal.
+            resident = copy.deepcopy(storage_release)
+            resident["variants"] = {"canonical": {"windows": {"versions": versions}}}
+            resident["versions"] = {"ecell4_base": "2.1.2+lsym.7.cuda1"}
+            resident["resident_extension"] = {"automatic_http_integration": True}
+            with self.assertRaisesRegex(ValueError, "Resident build"):
+                importer.validate(folder, resident)
+            report["checks"].append("verify_resident_http")
+            clean["checks"].append("verify_resident_http")
+            clean_path.write_text(json.dumps(clean))
+            root = ROOT / "projects/engine/backends"
+            files = [*root.glob("metal/*.hpp"), root / "metal/MetalExecutor.mm", root / "metal/Transactions.metal",
+                     root / "resident/resident_web.py", root / "threads/ThreadPool.hpp",
+                     *(root / "cuda/resident" / n for n in ("lsym_resident.py", "build.py",
+                        "ResidentCore.hpp", "ResidentArrays.hpp", "ResidentFilament.hpp", "ResidentEngine.cpp"))]
+            report["resident_sources"] = {p.relative_to(root).as_posix(): importer.sha256(p) for p in files}
+            (folder / "report.json").write_text(json.dumps(report))
+            log = folder / "clean-verify_resident_http.log"
+            log.write_text("NO METAL DEVICE on this runner")
+            with self.assertRaisesRegex(ValueError, "Metal device"):
+                importer.validate(folder, resident)
+            log.write_text("PASS metal {'metal_steps': 32}")
+            self.assertIn("metal", importer.validate(folder, resident)[2]["spatiocyte_executors"])
             wrong = copy.deepcopy(manifest); wrong['runtime_source_sha256']['server.py'] = 'different'
             with self.assertRaisesRegex(ValueError, 'source differs'):
                 importer.validate(folder, wrong)

@@ -2,8 +2,23 @@
 
 Este proyecto adapta los modelos del editor a E-Cell4, expone la API HTTP,
 administra resultados/checkpoints y empaqueta el ejecutable descargable.
-El cálculo C++ pertenece a `../engine`; aquí no se implementan hilos ni CUDA.
+El cálculo C++ y los ejecutores std::thread, CUDA y Metal pertenecen a `../engine`.
 La interfaz React pertenece a `../web` y no se incluye en el ejecutable.
+
+Para Spatiocyte, `GET /version` anuncia los ejecutores que incluye el proceso
+en `spatiocyte_executors`. La disponibilidad de hardware se comprueba al crear
+la simulación. `simulation.spatiocyte_executor` admite `auto`, `cpu`, `threads`,
+`cuda`, `metal` y `native`. El editor solicita `auto`. Si se omite el parámetro
+se conserva el comportamiento nativo de los clientes anteriores. El resultado
+incluye `execution.runs` con el modo efectivo y los motivos de sustitución.
+Para empaquetar el adaptador se requiere también el árbol `projects/engine`
+y un compilador C++17. Véase [el informe](../../docs/resident-webmetal-20261213.md).
+
+Los resultados de cada ejecución se guardan bajo
+`results/nombremodelo-AAAA-MM-DD-HH-MM-SS/`, usando `modelFileName` del proyecto
+y la hora local del equipo que ejecuta el motor. Las colisiones añaden `-2`,
+`-3`, etc. Los directorios antiguos identificados por UUID siguen siendo válidos.
+Véase `../../docs/storage.md` para las rutas persistentes y los temporales.
 
 ## Desarrollo independiente
 

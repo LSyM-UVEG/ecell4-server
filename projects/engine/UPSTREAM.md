@@ -5,9 +5,10 @@ bindings, además de Spatiocyte: este solver no es un proyecto independiente
 del resto de la biblioteca. El servidor HTTP y la web están fuera del árbol.
 
 `upstream.lock.json` registra el ancestro original sin modificaciones, su URL
-y SHA-256. La reorganización conserva **ecell4_base 2.1.2**, con 16 archivos
-localmente distintos: orden estable de especies, acceso a checkpoints y sus
-bindings. No actualiza silenciosamente la física a la punta de GitHub.
+y SHA-256. Se conserva **ecell4_base 2.1.2** como ancestro. Los cambios locales
+incluyen orden estable de especies, checkpoints, perfilado, correcciones
+científicas de la auditoría y optimizaciones compartidas por canónica e hilos.
+No se actualiza silenciosamente la física a la punta de GitHub.
 `greens_functions` se fija separadamente; no sigue una rama móvil.
 
 ## Preparar una actualización
@@ -54,7 +55,7 @@ bindings. No actualiza silenciosamente la física a la punta de GitHub.
 
 ## Validar y registrar en SVN
 
-Actualizar explícitamente `VERSION` en `build.py` cuando cambia el motor.
+Actualizar explícitamente `BASE_VERSION` en `build.py` cuando cambia el motor.
 Revisar el SHA y versión de `greens_functions` si el nuevo upstream cambia ese
 submódulo; no sustituirlo automáticamente por el último. Si se pasa del sdist de
 PyPI a un archivo GitHub, revisar también las diferencias de empaquetado.
@@ -62,6 +63,25 @@ PyPI a un archivo GitHub, revisar también las diferencias de empaquetado.
 Ejecutar pruebas del gestor, compilar el wheel en Windows/Linux desde el mismo
 árbol, comparar `source_files_sha256` de sus `provenance.json` y probar
 reproducibilidad, difusión/reacción y checkpoints con el servidor empaquetado.
+Verificar primero la canónica con `tests/test_spatiocyte_audit.py`, incluidas
+las regresiones de canales, estequiometría e identidad de partículas. Después
+comparar la variante de hilos con esa canónica mediante `tests/verify_threads.py`.
+Ejecutar también `tests/test_spatiocyte_consistency.py` y los targets C++
+`OffLatticeSpace_test`/`SpatiocyteWorld_test`: cubren colocación completa de
+productos, cambios de ubicación, trazas parciales, intervalos nulos y fronteras
+de observación con eventos empatados o de tasa infinita. `lsym.6` corrige estos
+comportamientos en el código compartido; conservarlos durante la fusión.
+Mantener el orden de vecinos y los invariantes de las fases de solo lectura al
+fusionar cambios en `SurfaceStencil.hpp` y `SpatialNeighborIndex.hpp`.
+
+Para CUDA, `backends/cuda/` permanece fuera de la fusión de upstream. Revisar
+los adaptadores `ECELL4_CUDA` dentro de la copia mantenida: cualquier nueva escritura
+de ocupación en `LatticeSpaceVectorImpl` debe notificar al journal o invalidarlo.
+Un nuevo camino de escritura sin esa notificación puede dejar una copia GPU obsoleta.
+Si cambian los índices HCP, actualizar también `surface.cu`, regenerar PTX y ejecutar
+`lsym-cuda-test` contra el kernel CPU. Repetir pruebas físicas y de recuperación con
+GPU real, exigir `batches>0` y declarar explícitamente las plataformas sin hardware
+CUDA probado. Conservar la identificación completa del backend en checkpoints.
 Una fusión textual limpia no demuestra equivalencia científica. Los checkpoints
 exactos antiguos necesitan el ejecutable original conservado.
 

@@ -1,13 +1,39 @@
 """Bind the engine's HTTP listener before starting Uvicorn."""
 
 import argparse
+from datetime import datetime, timezone
 import errno
+from importlib.metadata import version
+from pathlib import Path
 import socket
 import sys
 
 DEFAULT_PORT = 62491
 FALLBACK_PORT = 8765
 PORT_UNAVAILABLE = {errno.EACCES, errno.EADDRINUSE, 10013, 10048}
+
+
+def startup_banner():
+    """Identify the loaded engine, independently of its executable filename."""
+    import ecell4_base
+
+    backend = getattr(ecell4_base, "__lsym_backend__", "canonical")
+    if backend == "canonical":
+        mode = "canonico"
+    elif backend.startswith("std-thread-"):
+        mode = "paralelo (CPU)"
+    elif backend.startswith("cuda-"):
+        mode = "CUDA"
+    else:
+        mode = backend
+    if getattr(sys, "frozen", False):
+        stamp = Path(__file__).with_name("engine-built-at.txt").read_text(encoding="ascii").strip()
+        date_label = "Compilado"
+    else:
+        stamp = datetime.fromtimestamp(Path(__file__).stat().st_mtime, timezone.utc).isoformat(timespec="seconds")
+        date_label = "Fuentes"
+    return (f"E-Cell4 {version('ecell4')} | Motor: {version('ecell4_base')} | "
+            f"{date_label}: {stamp} | Modo: {mode}")
 
 
 def port_number(value):
@@ -38,6 +64,7 @@ def bind_listener(host, port=None):
 
 
 def run_server(app, argv=None):
+    print(startup_banner(), flush=True)
     parser = argparse.ArgumentParser(description="Start the E-Cell4 simulation engine.")
     parser.add_argument("--host", default="0.0.0.0", help="Listen address (default: 0.0.0.0)")
     parser.add_argument(

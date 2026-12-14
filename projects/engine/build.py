@@ -23,7 +23,8 @@ sys.dont_write_bytecode = True
 from source_tools import configure_temporary_storage, load_lock, prepare_source
 configure_temporary_storage()
 
-VERSION = "2.1.2+lsym.2"
+BASE_VERSION = "2.1.2+lsym.7"
+VERSION = BASE_VERSION
 REVISION = "sorted-species-v1"
 SOURCES = {name: (spec["url"], spec["sha256"])
            for name, spec in load_lock().items() if isinstance(spec, dict)}
@@ -72,13 +73,24 @@ def wheel(extension, source, output):
 
 
 def main():
+    global VERSION
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--build-dir", type=Path, required=True)
     cli.add_argument("--cache", type=Path)
     cli.add_argument("--prefix", type=Path, help="Native dependencies prefix (Library/ on conda Windows, CONDA_PREFIX on macOS)")
     cli.add_argument("--jobs", type=int, default=2)
     cli.add_argument("--install", action="store_true")
+    cli.add_argument("--backend", choices=("canonical", "threads", "cuda"), default="canonical")
     args = cli.parse_args()
+    VERSION = BASE_VERSION + {"canonical": "", "threads": ".threads", "cuda": ".cuda1"}[args.backend]
+    if args.backend == "cuda":
+        if sys.platform == "darwin":
+            cli.error("CUDA backend is supported on Windows and Linux only")
+        cuda = Path(__file__).resolve().parent / "backends/cuda"
+        ptx = json.loads((cuda / "ptx.json").read_text(encoding="utf-8"))
+        for filename, key in (("surface.cu", "source_sha256"), ("SurfacePtx.hpp", "header_sha256")):
+            if sha256(cuda / filename) != ptx[key]:
+                cli.error("Stale CUDA PTX: run backends/cuda/generate_ptx.py")
     if os.name == "nt":
         import ctypes
         ctypes.windll.kernel32.SetErrorMode(1 | 2 | 0x8000)
@@ -110,6 +122,9 @@ def main():
                "-Dpybind11_DIR=" + pybind11.get_cmake_dir(),
                "-DCMAKE_LIBRARY_OUTPUT_DIRECTORY=" + str(build / "extension"),
                "-DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF",
+               "-DECELL4_LSYM_RUNTIME=ON",
+               "-DECELL4_THREADS=" + ("ON" if args.backend in ("threads", "cuda") else "OFF"),
+               "-DECELL4_CUDA=" + ("ON" if args.backend == "cuda" else "OFF"),
                "-DCMAKE_CXX_FLAGS=" + cxx_flags]
     if args.prefix:
         command.extend(["-DCMAKE_PREFIX_PATH=" + str(prefix), "-DBOOST_ROOT=" + str(prefix),
@@ -154,7 +169,7 @@ def main():
         if len(repaired) != 1:
             raise RuntimeError(f"Expected one repaired macOS wheel, found {repaired}")
         package = repaired[0]
-    provenance = {"version": VERSION, "revision": REVISION, "sources": SOURCES,
+    provenance = {"version": VERSION, "backend": args.backend, "revision": REVISION, "sources": SOURCES,
                   "upstream_lock": load_lock(),
                   "source_files_sha256": inputs, "python": sys.version,
                   "platform": platform.platform(), "wheel": package.name,

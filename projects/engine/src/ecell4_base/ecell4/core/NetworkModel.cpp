@@ -9,6 +9,7 @@ namespace ecell4
 
 bool NetworkModel::update_species_attribute(const Species& sp)
 {
+    ++revision_;
     species_container_type::iterator i(std::find(species_attributes_.begin(), species_attributes_.end(), sp));
     if (i == species_attributes_.end())
     {
@@ -21,12 +22,14 @@ bool NetworkModel::update_species_attribute(const Species& sp)
 
 void NetworkModel::add_species_attribute(const Species& sp, const bool proceed)
 {
+    ++revision_;
     species_attributes_.push_back(sp);
     species_attributes_proceed_.push_back(proceed);
 }
 
 void NetworkModel::remove_species_attribute(const Species& sp)
 {
+    ++revision_;
     species_container_type::iterator i(std::find(species_attributes_.begin(), species_attributes_.end(), sp));
     if (i == species_attributes_.end())
     {
@@ -133,6 +136,7 @@ std::vector<ReactionRule> NetworkModel::apply(
 
 void NetworkModel::add_reaction_rule(const ReactionRule& rr)
 {
+    ++revision_;
     if (rr.has_descriptor())
     {
         reaction_rules_.push_back(rr);
@@ -176,6 +180,7 @@ void NetworkModel::add_reaction_rule(const ReactionRule& rr)
 
 void NetworkModel::remove_reaction_rule(const ReactionRule& rr)
 {
+    ++revision_;
     reaction_rule_container_type::size_type removed = 0;
     while (true)
     {

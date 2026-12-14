@@ -13,6 +13,12 @@ namespace spatiocyte
 
 void SpatiocyteSimulator::initialize()
 {
+    // Reject unsupported stoichiometry before clearing or rebuilding state.
+    // Zeroth order has its own arbitrary-size, capacity-checked product batch.
+    for (const auto& rule : model()->reaction_rules())
+        if (rule.reactants().size() > 2 ||
+            (!rule.reactants().empty() && rule.products().size() > 2))
+            throw NotSupported("Spatiocyte supports at most two reactants and two products for first/second-order reactions");
     last_reactions_.clear();
     species_list_.clear(); // XXX:FIXME: Messy patch
 
@@ -43,12 +49,26 @@ void SpatiocyteSimulator::initialize()
 
 void SpatiocyteSimulator::update_alpha_map()
 {
+    alpha_map_.clear();
     std::shared_ptr<Model> model_(model());
     if (!model_ || !model_->is_static())
         return;
 
+    // Competing channels share one encounter probability budget. Bounding
+    // each channel separately biases the result toward the first rule.
+    std::map<std::pair<Species, Species>, ReactionRule> channels;
     for (const auto &rule : model_->reaction_rules())
     {
+        if (rule.reactants().size() != 2) continue;
+        auto a = rule.reactants()[0], b = rule.reactants()[1];
+        if (b < a) std::swap(a, b);
+        auto inserted = channels.emplace(std::make_pair(a, b), rule);
+        if (!inserted.second)
+            inserted.first->second.set_k(inserted.first->second.k() + rule.k());
+    }
+    for (const auto &entry : channels)
+    {
+        const auto &rule = entry.second;
         const ReactionRule::reactant_container_type &reactants(
             rule.reactants());
         if (reactants.size() != 2)
@@ -133,27 +153,35 @@ SpatiocyteSimulator::create_first_order_reaction_event(
 
 void SpatiocyteSimulator::finalize()
 {
+    std::vector<reaction_type> partial_reactions;
     for (const auto &item : scheduler_.events())
     {
         const auto &event(item.second);
-        const Real queued_time(event->time() - event->dt());
         auto *step3_event(dynamic_cast<StepEvent<3> *>(event.get()));
-        if (step3_event != NULL && queued_time < t())
+        // Reaction events have no dt_; never read that uninitialized member.
+        if (step3_event != NULL && event->time() - event->dt() < t())
         {
+            const Real queued_time(event->time() - event->dt());
             const Real factor((t() - queued_time) / event->dt());
             // assert(factor <= 1);
+            step3_event->clear_reactions();
             step3_event->walk(step3_event->alpha() * factor);
+            partial_reactions.insert(partial_reactions.end(), step3_event->reactions().begin(), step3_event->reactions().end());
         }
         auto *step2_event(dynamic_cast<StepEvent<2> *>(event.get()));
-        if (step2_event != NULL && queued_time < t())
+        if (step2_event != NULL && event->time() - event->dt() < t())
         {
+            const Real queued_time(event->time() - event->dt());
             const Real factor((t() - queued_time) / event->dt());
             // assert(factor <= 1);
+            step2_event->clear_reactions();
             step2_event->walk(step2_event->alpha() * factor);
+            partial_reactions.insert(partial_reactions.end(), step2_event->reactions().begin(), step2_event->reactions().end());
         }
     }
 
     initialize();
+    last_reactions_.swap(partial_reactions);
 }
 
 void SpatiocyteSimulator::step()
@@ -176,6 +204,10 @@ bool SpatiocyteSimulator::step(const Real &upto)
         return true;
     }
 
+    // Preserve RNG, reaction records and the calendar for an empty interval.
+    // Due events at t are handled above and must not be skipped.
+    if (upto == t()) return false;
+
     world_->set_t(upto);
     last_reactions_.clear();
     dt_ = scheduler_.next_time() - t();
@@ -185,6 +217,9 @@ bool SpatiocyteSimulator::step(const Real &upto)
 
 void SpatiocyteSimulator::step_()
 {
+#ifdef ECELL4_LSYM_RUNTIME
+    lsym::RuntimeProfile::Scope step_scope(world_->runtime_profile, lsym::RuntimeProfile::Step);
+#endif
     scheduler_type::value_type top(scheduler_.pop());
     const Real time(top.second->time());
     world_->set_t(time);
@@ -203,7 +238,8 @@ void SpatiocyteSimulator::step_()
             // if (!world_->has_species(species))
             if (std::find(species_list_.begin(), species_list_.end(),
                           species) ==
-                species_list_.end()) // XXX:FIXME: Messy patch
+                species_list_.end() &&
+                std::find(new_species.begin(), new_species.end(), species) == new_species.end())
                 new_species.push_back(species);
         }
     }

@@ -5,6 +5,7 @@ import errno
 import io
 import socket
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -12,6 +13,11 @@ import engine_startup
 
 
 class ListenerTests(unittest.TestCase):
+    def setUp(self):
+        banner = patch.object(engine_startup, "startup_banner", return_value="E-Cell4 test identity")
+        banner.start()
+        self.addCleanup(banner.stop)
+
     def test_denied_default_port_uses_fallback(self):
         # socket.create_server may report Windows errors as errno, without winerror.
         for error_code in (errno.EACCES, errno.EADDRINUSE, 10013, 10048):
@@ -66,6 +72,11 @@ class ListenerTests(unittest.TestCase):
 
 
 class StartupTests(unittest.TestCase):
+    def setUp(self):
+        banner = patch.object(engine_startup, "startup_banner", return_value="E-Cell4 test identity")
+        banner.start()
+        self.addCleanup(banner.stop)
+
     def test_server_receives_the_open_socket_and_prints_its_actual_port(self):
         uvicorn = Mock()
         uvicorn.Server.return_value.started = True
@@ -87,6 +98,7 @@ class StartupTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()) as output:
             status = engine_startup.run_server(app, ["--host", "127.0.0.1", "--port", "0"])
         self.assertEqual(status, 0)
+        self.assertEqual(output.getvalue().splitlines()[0], "E-Cell4 test identity")
         uvicorn.Config.assert_called_once_with(app, host="127.0.0.1", port=captured["port"])
         self.assertIn(f"Engine Server URL in the web interface to: http://127.0.0.1:{captured['port']}", output.getvalue())
         self.assertEqual(captured["socket"].fileno(), -1)
@@ -101,7 +113,16 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertEqual(create.call_count, 1)
         self.assertIn("--port 0", errors.getvalue())
-        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(output.getvalue(), "E-Cell4 test identity\n")
+
+    def test_identity_precedes_port_fallback_warnings(self):
+        combined = io.StringIO()
+        with patch.object(engine_startup.socket, "create_server",
+                          side_effect=OSError(errno.EACCES, "denied")), \
+                contextlib.redirect_stdout(combined), contextlib.redirect_stderr(combined):
+            self.assertEqual(engine_startup.run_server(object(), []), 1)
+        self.assertEqual(combined.getvalue().splitlines()[0], "E-Cell4 test identity")
+        self.assertIn("Trying another port", combined.getvalue())
 
     def test_invalid_port_is_rejected_before_binding(self):
         for value in ("-1", "65536", "not-a-port"):
@@ -130,6 +151,35 @@ class StartupTests(unittest.TestCase):
         with patch.dict(sys.modules, {"uvicorn": uvicorn}), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(engine_startup.run_server(object(), ["--port", "0"]), 1)
+
+
+class BannerTests(unittest.TestCase):
+    def test_packaged_identity_uses_native_backend_and_build_date(self):
+        for backend, label in (("canonical", "canonico"),
+                               ("std-thread-surface-v1", "paralelo (CPU)"),
+                               ("std-thread-volume-reaction-v3", "paralelo (CPU)"),
+                               ("cuda-surface-v1", "CUDA"),
+                               ("cuda-volume-reaction-v2", "CUDA"),
+                               ("future-backend", "future-backend")):
+            with self.subTest(backend=backend), \
+                    patch.dict(sys.modules, {"ecell4_base": SimpleNamespace(__lsym_backend__=backend)}), \
+                    patch.object(engine_startup, "version", side_effect={"ecell4": "1.2.5", "ecell4_base": "2.1.2+lsym.6"}.__getitem__), \
+                    patch.object(sys, "frozen", True, create=True), \
+                    patch.object(engine_startup.Path, "read_text", return_value="2026-12-11T12:34:56Z\n"):
+                banner = engine_startup.startup_banner()
+                self.assertIn("E-Cell4 1.2.5 | Motor: 2.1.2+lsym.6", banner)
+                self.assertIn("Compilado: 2026-12-11T12:34:56Z", banner)
+                self.assertTrue(banner.endswith("Modo: " + label), banner)
+                self.assertEqual(len(banner.splitlines()), 1)
+
+    def test_source_launch_identifies_source_date_and_legacy_canonical(self):
+        with patch.dict(sys.modules, {"ecell4_base": SimpleNamespace()}), \
+                patch.object(engine_startup, "version", return_value="test"), \
+                patch.object(sys, "frozen", False, create=True), \
+                patch.object(engine_startup.Path, "stat", return_value=SimpleNamespace(st_mtime=0)):
+            banner = engine_startup.startup_banner()
+        self.assertIn("Fuentes: 1970-01-01T00:00:00+00:00", banner)
+        self.assertTrue(banner.endswith("Modo: canonico"), banner)
 
 
 if __name__ == "__main__":

@@ -24,9 +24,14 @@ if hasattr(sys.stdout, "reconfigure"):
 
 @contextlib.contextmanager
 def unavailable(port):
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        listener = socket.create_server(("127.0.0.1", port))
+        # WSL1 permits two SO_REUSEADDR listeners on the same address. This
+        # fixture must exclusively occupy it, rather than silently share it.
+        listener.bind(("127.0.0.1", port))
+        listener.listen()
     except OSError as exc:
+        listener.close()
         if exc.errno not in (errno.EACCES, errno.EADDRINUSE, 10013, 10048):
             raise
         yield  # Windows or another listener already makes this port unavailable.
@@ -146,7 +151,7 @@ def verify(binary, folder):
             else:
                 raise AssertionError("POST /version should return 405")
             assert native["native_revision"] == "sorted-species-v1", native
-            assert native["ecell4_base"] == "2.1.2+lsym.2", native
+            assert native["ecell4_base"] in ("2.1.2+lsym.4", "2.1.2+lsym.4.threads", "2.1.2+lsym.5", "2.1.2+lsym.5.threads", "2.1.2+lsym.5.cuda1", "2.1.2+lsym.6", "2.1.2+lsym.6.threads", "2.1.2+lsym.6.cuda1", "2.1.2+lsym.7", "2.1.2+lsym.7.threads", "2.1.2+lsym.7.cuda1"), native
             assert native["native_checkpoint"] == "ecell4-native-exact-v1", native
             assert "exact-checkpoints-v1" in native["capabilities"], native
             ast.parse(request(url, "/generate_script", payload)["code"])

@@ -19,7 +19,7 @@ import tarfile
 ROOT = Path(__file__).resolve().parents[2]
 CHECKS = ("smoke_engine", "verify_workflow_http", "verify_exact_http", "verify_live_http",
           "verify_spatial_http", "verify_world_sampling_http", "verify_curved_http", "verify_path_http",
-          "verify_saved_results_http", "verify_storage_http")
+          "verify_saved_results_http", "verify_storage_http", "verify_resident_http")
 
 
 def build(args):
@@ -33,7 +33,8 @@ def build(args):
     prefix = Path(args.prefix or os.environ.get("CONDA_PREFIX", sys.prefix)).resolve()
     if not (prefix / "include/boost").is_dir():
         raise RuntimeError("Activate projects/server/macos-environment.yml, or set --prefix to the native dependencies")
-    folder = Path(args.build_dir or os.environ.get("ECELL_BUILD_DIR", f".build/macos-{arch}")).resolve()
+    backend = args.backend
+    folder = Path(args.build_dir or os.environ.get("ECELL_BUILD_DIR", f".build/macos-{arch}-{backend}")).resolve()
     folder.mkdir(parents=True, exist_ok=True)
     python = folder / "venv/bin/python"
     env = dict(os.environ, MPLBACKEND="Agg", PYTHONNOUSERSITE="1", PYTHONUTF8="1",
@@ -50,22 +51,36 @@ def build(args):
         print(f"PASS {name}", flush=True)
 
     run("venv", [sys.executable, "-m", "venv", python.parents[1]])
+    backends = ROOT / "projects/engine/backends"
+    run("resident", [python, backends / "cuda/resident/build.py", "--out", folder / "resident"])
+    run("host-transactions-build", ["clang++", "-std=c++17", "-O2", "-Wno-unknown-attributes",
+                                    "-ffp-contract=off", ROOT / "projects/engine/tests/metal_transactions.cpp",
+                                    "-o", folder / "test-transactions"])
+    run("host-transactions", [folder / "test-transactions"])
+    tool = subprocess.run(["xcrun", "-sdk", "macosx", "metal", "--version"], capture_output=True)
+    if tool.returncode == 0:
+        run("shader", ["xcrun", "-sdk", "macosx", "metal", "-c", backends / "metal/Transactions.metal",
+                       "-o", folder / "Transactions.air"])
     run("build-tools", [python, "-m", "pip", "install", "pybind11==2.11.1", "delocate==0.13.0", "numpy"])
     # Build first: there may be no upstream ecell4_base wheel for Apple Silicon.
     run("native", [python, "projects/engine/build.py", "--build-dir", folder / "native",
-                   "--prefix", prefix, "--install"])
+                   "--prefix", prefix, "--backend", backend, "--install"])
     run("dependencies", [python, "-m", "pip", "install", "-r", "projects/server/requirements.txt",
                          "-c", "projects/server/build-constraints.txt"])
     run("pip-check", [python, "-m", "pip", "check"])
     run("pip-freeze", [python, "-m", "pip", "freeze", "--all"])
     run("timestamp", [python, "projects/server/build_timestamp.py", folder / "engine-built-at.txt"])
-    name = f"E-Cell4-Engine-macos-{arch}"
+    variant = "threads-" if backend == "threads" else ""
+    name = f"E-Cell4-Engine-{variant}macos-{arch}"
     command = [python, "-m", "PyInstaller", "--name", name, "--onefile", "--clean", "--noconfirm",
                "--target-arch", arch, "--distpath", folder / "dist", "--workpath", folder / "work",
                "--specpath", folder, "--collect-all", "ecell4", "--collect-all", "ecell4_base",
                "--copy-metadata", "h5py"]
     if args.codesign_identity:
         command.extend(["--codesign-identity", args.codesign_identity])
+    command.extend(["--add-binary", f"{folder / 'resident/liblsym_resident.dylib'}:.",
+                    "--add-data", f"{backends / 'cuda/resident/lsym_resident.py'}:.",
+                    "--add-data", f"{backends / 'resident/resident_web.py'}:."])
     for path in [ROOT / f"projects/server/{name}.py" for name in ("rng_state", "checkpoints", "live_results", "storage_paths")]:
         command.extend(["--add-data", f"{path}:."])
     command.extend(["--add-data", f"{folder / 'engine-built-at.txt'}:.", "projects/server/server.py"])
@@ -74,6 +89,9 @@ def build(args):
     binary = folder / "dist" / name
     run("architecture", ["lipo", binary, "-verify_arch", arch])
     run("codesign", ["codesign", "--verify", "--strict", "--verbose=2", binary])
+    run("verify_startup_banner", [python, "projects/server/tests/verify_startup_banner.py", binary,
+                                  "--mode", "paralelo (CPU)" if backend == "threads" else "canonico",
+                                  "--output", folder / "banner.json"])
     for check in CHECKS:
         run(check, [python, "-u", f"projects/server/tests/{check}.py", binary])
     run("runtime", [python, "projects/server/tests/verify_packaged_runtime.py", binary,
@@ -83,7 +101,17 @@ def build(args):
               "filename": name, "size": binary.stat().st_size,
               "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
               "built_at": (folder / "engine-built-at.txt").read_text().strip(),
-              "checks": list(CHECKS), "runtime": runtime,
+              "backend": backend, "startup": json.loads((folder / "banner.json").read_text()),
+              "checks": ["verify_startup_banner", *CHECKS], "runtime": runtime,
+              "metal_shader_compiled": tool.returncode == 0,
+              "resident_check": (folder / "verify_resident_http.log").read_text(errors="replace")[-512:],
+              "resident_sources": {p.relative_to(backends).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                                   for p in [*backends.glob("metal/*.hpp"), backends / "metal/MetalExecutor.mm",
+                                             backends / "metal/Transactions.metal", backends / "resident/resident_web.py",
+                                             backends / "cuda/resident/ResidentArrays.hpp", backends / "cuda/resident/ResidentFilament.hpp",
+                                             backends / "cuda/resident/build.py",
+                                             backends / "cuda/resident/lsym_resident.py", backends / "cuda/resident/ResidentEngine.cpp",
+                                             backends / "cuda/resident/ResidentCore.hpp", backends / "threads/ThreadPool.hpp"]},
               "native": json.loads((folder / "native/provenance.json").read_text()),
               "native_patch_sha256": {name: hashlib.sha256((ROOT / 'projects/engine' / name).read_bytes()).hexdigest()
                                       for name in ('build.py', 'source_tools.py', 'upstream.lock.json', 'src/ecell4_base/ecell4/python_api/exact_checkpoint.hpp')},
@@ -105,5 +133,6 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--prefix", default=os.environ.get("ECELL_NATIVE_PREFIX"))
     cli.add_argument("--build-dir")
+    cli.add_argument("--backend", choices=("canonical", "threads"), default="canonical")
     cli.add_argument("--codesign-identity", default=os.environ.get("ECELL_CODESIGN_IDENTITY"))
     build(cli.parse_args())

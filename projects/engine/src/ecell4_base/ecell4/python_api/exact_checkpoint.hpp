@@ -161,9 +161,30 @@ struct ExactCheckpointAccess {
         sim.num_steps_ = steps;
     }
 
+    static cp::dict execution_identity(const spatiocyte::SpatiocyteSimulator& sim) {
+        cp::dict out;
+#ifdef ECELL4_CUDA
+        out["execution_backend"] = "cuda-volume-reaction-v2";
+        out["execution_threads"] = sim.world()->num_threads();
+#elif defined(ECELL4_THREADS)
+        out["execution_backend"] = "std-thread-volume-reaction-v3";
+        out["execution_threads"] = sim.world()->num_threads();
+#else
+        out["execution_backend"] = "canonical-v1";
+        out["execution_threads"] = 1;
+#endif
+#ifdef VERSION_INFO
+        out["native_build"] = VERSION_INFO;
+#else
+        out["native_build"] = "unversioned";
+#endif
+        out["native_platform"] = Py_GetPlatform();
+        return out;
+    }
     static cp::dict capture(const spatiocyte::SpatiocyteSimulator& sim) {
         using namespace spatiocyte;
         auto out = base(sim, "spatiocyte");
+        for (auto item : execution_identity(sim)) out[item.first] = item.second;
         auto& world = *sim.world();
         out["particle_id_lot"] = std::to_string(world.sidgen_.next_.lot());
         out["particle_id_serial"] = std::to_string(world.sidgen_.next_.serial());
@@ -223,6 +244,13 @@ struct ExactCheckpointAccess {
                         const std::vector<std::string>& frame_species = {}) {
         using namespace spatiocyte;
         auto steps = read_base(sim, data, "spatiocyte");
+        const auto identity = execution_identity(sim);
+        for (const char* key : {"execution_backend", "native_build", "native_platform"}) {
+            require(data.contains(key) && cp::cast<std::string>(data[key]) == cp::cast<std::string>(identity[key]),
+                    "Checkpoint belongs to another native backend, build or platform");
+        }
+        require(data.contains("execution_threads") && integer(data["execution_threads"], 256) >= 1,
+                "Invalid checkpoint thread count");
         auto& world = *sim.world();
         auto spaces = cp::cast<cp::list>(data["spaces"]);
         auto known = world.list_species();
