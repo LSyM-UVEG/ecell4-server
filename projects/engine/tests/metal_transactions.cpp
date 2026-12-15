@@ -146,7 +146,19 @@ void chain_test(std::mt19937& rng) {
             const auto draw=metal_abi::limit(random.uniform());
             assert(sample.draw.x==draw.high && sample.draw.y==draw.low);
         }
+        auto copy=p;
+        auto occupants=owner;
+        std::array<Attempt,n> attempts{};
+        View packet=v;packet.p=copy.data();packet.owner=occupants.data();packet.a=attempts.data();
+        shader::DrawBatch b{n,n,cfg.seed,cfg.event_id,0};
+        std::array<shader::Proposal,n> out{};
+        std::array<metal_abi::Proposal,n> props{};
+        for(unsigned i=0;i<n+5;++i)shader::propose_batch(out.data(),b,i);
+        std::memcpy(props.data(),out.data(),sizeof(props));
+        const int used=metal_abi::commit_proposals(packet,props.data());
+        assert(used>0);
         for(int i=0;i<n;++i)if(a[i].pending)apply_attempt(v,i);
+        assert(occupants==owner && std::memcmp(copy.data(),p.data(),sizeof(p))==0);
         std::shuffle(order.begin(),order.end(),rng);
         for(auto i:order)shader::propose_chain(paths.data(),locks.data(),cfg,gpu.data(),other.data(),neighbors.data(),i);
         std::shuffle(order.begin(),order.end(),rng);

@@ -18,7 +18,7 @@ baseline = Path(os.environ['LSYM_METAL_BASELINE']).resolve(strict=True)
 os.environ.pop('LSYM_RESIDENT_LIBRARY', None)
 os.environ.pop('LSYM_METAL_PROFILE', None)
 os.environ.pop('LSYM_METAL_DIRECT', None)
-compact = platform.machine() == 'x86_64'
+intel = platform.machine() == 'x86_64'
 new = runtime.library()
 assert hasattr(new, 'resident_metal_metrics')
 runtime._LIB = None
@@ -69,7 +69,7 @@ def measure(case, prepared, native, seed, variant, diagnostic=False):
             if variant in ('new', 'direct') or (variant == 'old' and case == 'surface'):
                 row.update(sim.metal_metrics())
                 assert 0 < row['submissions'] <= steps
-                if variant == 'new' and case == 'diffusion' and compact:
+                if variant == 'direct' and case == 'diffusion' and intel:
                     assert row['generated'] == 0 and row['submissions'] == steps, row
                 elif variant in ('new', 'direct'):
                     assert row['generated'] == steps, row
@@ -77,7 +77,7 @@ def measure(case, prepared, native, seed, variant, diagnostic=False):
                         assert row['submissions'] == steps, row
                     else:
                         assert row['submissions'] < steps, row
-                        if case != 'diffusion':
+                        if case != 'diffusion' or intel:
                             assert row['ordered'] > 0, row
             return row
     finally:
@@ -96,7 +96,7 @@ for case in ('diffusion', 'reaction', 'surface'):
         assert threads['sha256'] == cpu['sha256'], (case, seed)
         for rep in range(1 if seed == 999 else 3):
             order = ('old', 'new') if (seed + rep) % 2 == 0 else ('new', 'old')
-            if case != 'diffusion':
+            if case != 'diffusion' or intel:
                 pos = (seed + rep) % 3
                 order = (*order[:pos], 'direct', *order[pos:])
             rows = {k: measure(case, prepared, native, seed, k) for k in order}

@@ -68,7 +68,7 @@ public:
             // the CPU proposal path and the original shared-buffer semantics.
             const size_t bytes=size_t(v.m->sites)*12*sizeof(int);
             // Both Intel runners regressed with large chains of encoders.
-            // Retain the compact GPU path there, with CPU candidate lists.
+            // Group draws on Intel too, retaining compact lists as fallback.
 #if defined(__x86_64__)
             const bool chainDevice=false;
 #else
@@ -87,7 +87,8 @@ public:
                     proposeChain=compile(library,@"propose_chain");
                     applyChain=compile(library,@"apply_chain");
                 }
-            } else if(!std::getenv("LSYM_METAL_DIRECT")) {
+            }
+            if((!volumeReserve || !chainDevice) && !std::getenv("LSYM_METAL_DIRECT")) {
                 // A fixed 4 MiB working set. Retain the direct encoder when
                 // the allocation fails or the live slot range grows too far.
                 proposals=[device newBufferWithLength:size_t(maxDraws)*sizeof(Proposal)

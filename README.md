@@ -33,8 +33,8 @@ periodic HCP models. Look for all five markers in the same verification log.
 - `PASS Metal MinDE recruitment`
 
 A run without a Metal device can test CPU behavior only. On arm64, independent clocks allow grouping
-rule-free 3D walks. Intel keeps the compact volume path. For reactive models
-with at most 32,768 slots, Metal prepares up to 64 rows of Philox proposals
+rule-free 3D walks. For Intel diffusion and for reactive models on
+either architecture, up to 32,768 slots, Metal prepares up to 64 rows of Philox proposals
 per submission and C++ resolves live contacts in logical order. Set
 `LSYM_METAL_DIRECT=1` for direct per-step dispatch instead. Exact checkpoint continuation through the Metal
 HTTP interface remains unsupported. The CI timing test compares the packaged
