@@ -1,10 +1,10 @@
 {
   "sources": {
-    "ResidentCore.hpp": "2103d9901e9f46c8cb69e3a476d443d772223aeab54288d201d984e329c4d41a",
-    "ResidentWalk.hpp": "a6103916316d3eecfe5bc9f6434fbbbd4ffd3beb7e1a0d46e685a3a1d3c359bb",
+    "ResidentCore.hpp": "dc76ccea2f51d9919b3ad7efdae58cb04495e9692166fec9ece52833a571f2fa",
+    "ResidentWalk.hpp": "f17b6c72943574232a2fab2132f4be1431338f420d9204c66fc183b065d9c658",
     "resident.cu": "688dfc3cf3e0bec6baa1995ae0ac94e04ab095675ac86837d76148015fd89f15",
-    "resident_grid.cu": "37b8b5eb6e08f22bfc759126bbbea95b2e2c15dbe9e44640d8242cb9e03be10a"
+    "resident_grid.cu": "3f471bb7daa19804522b733d622cf01f2d64e825153b04c1a94c93977b6bd187"
   },
-  "ptx_sha256": "ffba23206c4af7928dddd7b5d3b2b30b831ee0263f5a188cdb196945abb817ff",
+  "ptx_sha256": "fa605be4731287cf9ab26f6d9e3f3be20a1338bf22a22452abdf66cf5c8a003d",
   "compiler": "nvcc: NVIDIA (R) Cuda compiler driver\nCopyright (c) 2005-2025 NVIDIA Corporation\nBuilt on Wed_Jan_15_19:38:46_Pacific_Standard_Time_2025\nCuda compilation tools, release 12.8, V12.8.61\nBuild cuda_12.8.r12.8/compiler.35404655_0\n"
 }

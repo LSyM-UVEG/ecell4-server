@@ -7,19 +7,20 @@ from lsym_resident import IMPLEMENTATION, PreparedModel
 
 
 class Run:
-    def __init__(self, engine, world, names, interval, info):
+    def __init__(self, engine, world, names, interval, info, origin=0.0):
         self.engine = engine
         self.edges = list(world.edge_lengths())
         self.names = names
         self.columns = [engine.prepared.index[name] for name in names]
         self.interval = interval
         self.info = info
+        self.origin = origin
         self.clock = 0.0
         self.counts = engine.counts()
         self.rows = [self.row(0.0)]
 
     def t(self):
-        return self.clock
+        return self.origin + self.clock
 
     def edge_lengths(self):
         return self.edges
@@ -42,7 +43,7 @@ class Run:
         return self.counts[name]
 
     def row(self, time):
-        return [time] + [self.counts[name] for name in self.names]
+        return [self.origin + time] + [self.counts[name] for name in self.names]
 
     def data(self):
         return self.rows
@@ -64,7 +65,7 @@ class Run:
             counts = self.engine.sample_counts(times)
             self.clock = times[-1]
             self.counts = dict(zip(self.engine.prepared.names, counts[-1].tolist()))
-            self.rows.extend([t, *row] for t, row in
+            self.rows.extend([self.origin + t, *row] for t, row in
                              zip(times[:sampled], counts[:sampled, self.columns].tolist()))
 
     def snapshot_positions(self):
@@ -72,13 +73,78 @@ class Run:
         index = self.engine.prepared.index
         return {name: xyz[particles['species'] == index[name]].tolist() for name in self.names}
 
+    def recovery_state(self):
+        """Only called after a complete scheduled observation, never during a walk."""
+        import base64
+        import hashlib
+        from lsym_resident import VERSION
+
+        state, particles, owners = self.engine.snapshot()
+        if self.engine.backend != 'cuda' or state.partial != -1 or state.error or state.time != self.clock:
+            raise ValueError("CUDA is not at a recovery boundary")
+        if not state.done:
+            # Before the first launch the calendar is initialized and no
+            # proposals exist. Mark this pristine boundary as restorable.
+            if state.time or state.event:
+                raise ValueError("Cannot checkpoint an unfinished CUDA walk")
+            state.done = 1
+        # Philox is addressed by (seed, event, slot, draw). No partial
+        # stream survives a completed walk. Keep holes and IDs in slot order.
+        return dict(version=VERSION, implementation=IMPLEMENTATION, backend='cuda',
+                    platform=sys.platform, model=self.engine.prepared.fingerprint,
+                    seed=state.seed, event=state.event, time=state.time,
+                    state=base64.b64encode(bytes(state)).decode('ascii'),
+                    slots=base64.b64encode(particles[:state.high].tobytes()).decode('ascii'),
+                    owners_sha256=hashlib.sha256(owners).hexdigest(),
+                    blocks=self.engine.last_blocks)
+
+    def restore_recovery(self, saved, rows):
+        import base64
+        import hashlib
+        from lsym_resident import State, PARTICLE_DTYPE
+
+        prepared = self.engine.prepared
+        if (saved['implementation'] != IMPLEMENTATION or saved['model'] != prepared.fingerprint
+                or saved['seed'] != self.info['seed']):
+            raise ValueError("Incompatible CUDA recovery model, implementation or seed")
+        raw = base64.b64decode(saved['state'], validate=True)
+        state = State.from_buffer_copy(raw)
+        slots = np.frombuffer(base64.b64decode(saved['slots'], validate=True), dtype=PARTICLE_DTYPE)
+        if len(slots) != state.high or len(slots) > prepared.model.capacity:
+            raise ValueError("Invalid CUDA slot count")
+        for i in range(prepared.model.species):
+            dt = prepared.model.sp[i].dt
+            due = state.time + dt if state.active[i] else math.inf
+            if state.next[i] != due:
+                raise ValueError("Invalid CUDA diffusion calendar")
+        # All unoccupied sites belong to the immutable lattice. Rebuild
+        # ownership, then require a bitwise match before uploading anything.
+        particles = np.zeros(prepared.model.capacity, dtype=PARTICLE_DTYPE)
+        particles['species'] = -1
+        particles[:state.high] = slots
+        owners = prepared.base.copy()
+        live = np.flatnonzero(slots['species'] >= 0)
+        sites = slots['site'][live]
+        if np.any(sites < 0) or np.any(sites >= len(owners)):
+            raise ValueError("Invalid CUDA particle site")
+        owners[sites] = live
+        if hashlib.sha256(owners).hexdigest() != saved['owners_sha256']:
+            raise ValueError("CUDA checkpoint occupancy differs from the original lattice")
+        # Simulator.restore also validates the model, backend, IDs, support,
+        # counts and slot ownership before the resident C++ restore.
+        self.engine.restore(dict(saved, state=raw, particles=particles.tobytes(), owners=owners.tobytes()))
+        self.clock = state.time
+        self.counts = dict(zip(prepared.names, state.counts))
+        self.rows = rows
+        self.info['blocks'] = saved['blocks']
+
     def finish(self):
         self.info.update(blocks=self.engine.last_blocks, metal_steps=self.engine.metal_steps,
                          events=self.engine.state().event)
         self.engine.close()
 
 
-def select_execution(requested, seed, model, world, simulator, observer, names, interval):
+def select_execution(requested, seed, model, world, simulator, observer, names, interval, *, frame_time=None):
     if not math.isfinite(interval) or interval <= 0:
         raise ValueError("Invalid count interval")
     info = dict(requested=requested, seed=seed, actual='native')
@@ -116,5 +182,7 @@ def select_execution(requested, seed, model, world, simulator, observer, names, 
         actual, threads = 'threads', workers
         engine = prepared.instantiate(simulator, seed, 'cpu', workers)
     info.update(actual=actual, threads=threads, implementation=IMPLEMENTATION)
-    run = Run(engine, world, names, interval, info)
+    if frame_time is not None:
+        info.update(source_time=frame_time, continuation="positions", rng_restored=False)
+    run = Run(engine, world, names, interval, info, origin=frame_time or 0.0)
     return run, run, run, info

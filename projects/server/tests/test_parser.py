@@ -46,12 +46,17 @@ class JsonOutputTests(unittest.TestCase):
                     "simulation": {"solver": solver, "duration": 0.2},
                 })
                 target = Path(folder) / "out.json"
+                # This isolated writer test bypasses generatePython, which
+                # normally selects the executor before generating the JSON.
+                parser.executor, parser.native_reason = "native", None
                 # Execute the generated output code, including its JSON writer.
                 # Syntax-only validation misses the undefined JSON name `null`.
                 exec(parser._genJsonOutput(str(target)), {
                     "all_results": [], "positions_history": [], "history_times": [],
                 })
                 result = json.loads(target.read_text(encoding="utf-8"))
+                if solver == "spatiocyte":
+                    self.assertEqual(result["execution"]["runs"], [{"actual": "native", "reason": None}])
                 self.assertEqual(result["structures"], parser.structures)
                 self.assertIsNone(result["structures"][0]["parentName"])
                 self.assertIsNone(result["structures"][1]["radius"])

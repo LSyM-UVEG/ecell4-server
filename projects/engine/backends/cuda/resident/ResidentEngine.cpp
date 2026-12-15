@@ -25,7 +25,7 @@ thread_local std::string error;
 using DevicePtr=unsigned long long;
 struct Driver {
     void* library=nullptr;void* context=nullptr;void* module=nullptr;void* kernel=nullptr;
-    void* grid_module=nullptr;void* grid_kernel=nullptr;
+    void* grid_module=nullptr;void* grid_kernel=nullptr;void* local_kernel=nullptr;void* diffusion_kernel=nullptr;
     std::once_flag grid_loaded;
     int cooperative=0, multiprocessors=0;
     int (CC *attribute)(int*,int,int);
@@ -82,13 +82,23 @@ struct Driver {
         check(load(&module,resident_ptx));check(function(&kernel,module,"resident_run"));
         void* previous;check(pop(&previous));
     }
-    int grid_limit(int lanes){
+    int grid_limit(int lanes,int requested,void*& selected,bool diffusion){
         if(!cooperative)return 0;
         std::call_once(grid_loaded,[this]{
             check(load(&grid_module,resident_grid_ptx));
             check(function(&grid_kernel,grid_module,"resident_grid"));
+            check(function(&diffusion_kernel,grid_module,"resident_grid_diffusion"));
+            check(function(&local_kernel,grid_module,"resident_grid_local"));
         });
-        int per_sm=0;check(occupancy(&per_sm,grid_kernel,lanes,0));
+        selected=diffusion ? diffusion_kernel : (lanes<=512 ? local_kernel : grid_kernel);
+        int per_sm=0;check(occupancy(&per_sm,selected,lanes,0));
+        // Specialization can lower occupancy. Preserve
+        // explicit grid sizes whenever the general kernel can fit them.
+        if(selected!=grid_kernel && requested>per_sm*multiprocessors){
+            int general=0;
+            check(occupancy(&general,grid_kernel,lanes,0));
+            if(general>per_sm){selected=grid_kernel;per_sm=general;}
+        }
         return per_sm*multiprocessors;
     }
 };
@@ -151,7 +161,8 @@ struct Engine {
                 device.a=upload<Attempt>(nullptr,m.capacity*sizeof(Attempt));
                 const size_t index_words=(m.species+1)*(words_for(m.capacity)+groups_for(m.capacity));
                 device.masks=upload<uint32_t>(nullptr,index_words*sizeof(uint32_t));
-                device.active=upload<int>(nullptr,(2*size_t(m.capacity)+2)*sizeof(int));
+                // Two queues, two lengths and the controller invalidation flag.
+                device.active=upload<int>(nullptr,(2*size_t(m.capacity)+3)*sizeof(int));
                 if(!surface.empty())device.surface=upload(surface.data(),surface.size()*sizeof(uint16_t));
                 Driver::check(c.d.sync(nullptr)); // initialization precedes nonblocking streams
             } catch(...) {for(auto ptr:allocations)c.d.free(ptr);throw;}
@@ -243,6 +254,7 @@ API int resident_run_blocks(void** handles,int count,double until,int lanes,int 
     for(int i=0;i<count;++i){auto& e=*static_cast<Engine*>(handles[i]);if(e.gpu!=gpu||until<=e.state.time)throw std::invalid_argument("Mixed backend or non-increasing boundary");}
     if(gpu){Context c;
         auto& first=*static_cast<Engine*>(handles[0]);
+        void* grid_kernel=nullptr;
         const bool automatic=blocks==0;
         // Recruitment redistributes mobile particles between volume,
         // membrane and complexes. A single species can drop below a band
@@ -260,9 +272,25 @@ API int resident_run_blocks(void** handles,int count,double until,int lanes,int 
             const int population=recruitment?mobile:largest;
             const int target=population>=4096?32:population>=2048?16:population>=1024?8:1;
             blocks=count==1?std::min(target,c.d.multiprocessors):1;
+            // Keep each proposal in registers if the entire dense world
+            // fits in a resident grid. Leave explicit launch shapes alone.
+            if(count==1 && population>8192 && 4LL*population>=first.state.high)
+                blocks=std::max(blocks,(first.state.high+lanes-1)/lanes);
         }
         if(blocks>1){
-            int limit=c.d.grid_limit(lanes);
+            // Test the immutable model, never just the current number of
+            // reactions. Dormant rules still require the general scheduler.
+            bool diffusion=first.model.rules==0;
+            for(int s=0;diffusion && s<first.model.species;++s){
+                const auto& sp=first.model.sp[s];
+                if(std::isfinite(sp.dt) && sp.dimension!=3)diffusion=false;
+            }
+            int limit=c.d.grid_limit(lanes,blocks,grid_kernel,diffusion);
+            if(automatic && blocks>limit && blocks>c.d.multiprocessors){
+                // Otherwise limit barrier traffic while scanning the bitmap.
+                blocks=c.d.multiprocessors;
+                limit=c.d.grid_limit(lanes,blocks,grid_kernel,diffusion);
+            }
             if(automatic)blocks=std::max(1,std::min(blocks,limit));
             else if(blocks>limit)throw std::invalid_argument("Requested cooperative CUDA grid exceeds resident block limit "+std::to_string(limit));
         }
@@ -286,7 +314,7 @@ API int resident_run_blocks(void** handles,int count,double until,int lanes,int 
         }
         if(blocks>1){
             void* args[]={&first.device,&until};
-            Driver::check(c.d.launch_grid(c.d.grid_kernel,blocks,1,1,lanes,1,1,0,first.stream,args));
+            Driver::check(c.d.launch_grid(grid_kernel,blocks,1,1,lanes,1,1,0,first.stream,args));
         }else{
             void* args[]={&first.device,&dv,&observed,&until};
             Driver::check(c.d.launch(c.d.kernel,count,1,1,lanes,1,1,0,first.stream,args,nullptr));

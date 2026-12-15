@@ -48,7 +48,7 @@ import ecell4.prelude
 from parser import ECell4Parser
 from validation import validate_request, UNITS
 from checkpoints import (checkpoint_root, job_directory, create_job, lock_job, set_job_status, read_latest,
-                         decode_checkpoint, validate_checkpoint, require_exact_environment,
+                         decode_checkpoint, validate_checkpoint, require_exact_environment, has_exact_state, portable_checkpoint,
                          CheckpointWriter, MAX_CHECKPOINT_BYTES, JOB_PATTERN)
 
 @asynccontextmanager
@@ -335,10 +335,10 @@ def engine_version():
     library = {"darwin": "liblsym_resident.dylib", "win32": "lsym_resident.dll"}.get(sys.platform, "liblsym_resident.so")
     available = Path(os.environ.get("LSYM_RESIDENT_LIBRARY", Path(__file__).with_name(library))).is_file()
     return {
-        "release": "20261214-filament-native",
+        "release": "20261214-cuda-diffusion",
         "spatiocyte_executors": ["auto", "cpu", "threads", gpu, "native"] if available else ["native"],
         "built_at": ENGINE_BUILT_AT,
-        "capabilities": ["progress-stream", "initial-frame", "units-v1", "frame-time-continuation", "rng-state-v1", "checkpoints-v1", "exact-checkpoints-v1", "live-results-v1", "spatial-regions-v1", "world-sampling-v1", "structure-sites-v1", "curved-filament-v1", "filament-path-v1", "saved-results-v1"],
+        "capabilities": ["progress-stream", "initial-frame", "units-v1", "frame-time-continuation", "resident-frame-v1", "rng-state-v1", "checkpoints-v1", "exact-checkpoints-v1", "cuda-checkpoints-v1", "live-results-v1", "spatial-regions-v1", "world-sampling-v1", "structure-sites-v1", "curved-filament-v1", "filament-path-v1", "saved-results-v1"],
         "ecell4": version("ecell4"),
         "ecell4_base": version("ecell4_base"),
         "h5py": version("h5py"),
@@ -366,7 +366,9 @@ def list_checkpoints():
                 summary = {"job_id": directory.name, "saved": True, "saved_at": payload["created_at"],
                            "sequence": int(path.stem.split("-")[1]), "simulation_time": payload["frame"]["source_time"], "run": payload["run_index"] + 1,
                            "complete": payload["complete"], "solver": payload["request"]["simulation"]["solver"],
-                           "size_bytes": path.stat().st_size, "exact": bool(payload.get("native_state"))}
+                           "size_bytes": path.stat().st_size + sum(
+                               b["bytes"] for b in document.get("cuda_history", {}).get("blocks", [])),
+                           "exact": has_exact_state(payload)}
             try:
                 metadata = json.loads((directory / "job.json").read_text(encoding="utf-8"))
                 status = metadata.get("status", "interrupted")
@@ -410,6 +412,10 @@ def load_checkpoint(job_id):
 @app.get("/checkpoints/{job_id}")
 def download_checkpoint(job_id: str):
     document, _, _ = load_checkpoint(job_id)
+    try:
+        document = portable_checkpoint(document)
+    except ValueError as error:
+        raise HTTPException(status_code=413, detail=str(error)) from error
     return JSONResponse(document, headers={"Content-Disposition": f'attachment; filename="ecell4-checkpoint-{job_id}.json"'})
 
 
@@ -467,6 +473,7 @@ async def resume_checkpoint(job_id: str, options: ResumeOptions, connection: Req
         config["simulation"]["voxel_radius"] = payload["frame"]["voxel_radius"]
     config["simulation"].update(options.model_dump(exclude_none=True))
     parser = validated_parser(SimulationRequest(**config))
+    parser.checkpoint_digest = document["sha256"]
     async def stream():
         if errors:
             yield json.dumps({"type": "checkpoint_warning", "detail": "The latest file was invalid; using the previous valid checkpoint."}) + "\n"

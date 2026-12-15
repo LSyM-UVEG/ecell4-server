@@ -25,6 +25,8 @@ class ECell4Parser:
         self.simulation = {}
         self.observers = []
         self.resume_checkpoint = None
+        self.checkpoint_digest = None
+        self.resident = False
         self.checkpoint_directory = None
         self.live_file = None
         self._parse()
@@ -192,7 +194,12 @@ class ECell4Parser:
             self.executor = (self.raw.get("simulation") or self.raw.get("config") or {}).get("spatiocyte_executor", "native")
             if self.executor not in ("native", "auto", "cpu", "threads", "cuda", "metal"):
                 raise ValueError("Invalid Spatiocyte executor")
-            if cfg["checkpointsEnabled"] or cfg["saveRandomState"] or self.raw.get("initial_state"):
+            frame = self.raw.get("initial_state") or {}
+            restore_rng = frame.get("random_state") and frame.get("restore_random_state", True)
+            # A spatial frame supplies new initial positions, not a native
+            # event queue. Keep automatic replay and native RNG handling intact.
+            if ((cfg["checkpointsEnabled"] and self.executor != "cuda") or cfg["saveRandomState"] or restore_rng
+                    or (frame and self.executor not in ("cpu", "threads", "cuda"))):
                 self.native_reason = "continuation"
             # Preserve the native trajectory for existing automatic projects
             # with explicit sites. CPU/threads/CUDA can opt into resident sites.
@@ -502,7 +509,10 @@ class ECell4Parser:
     def _genSimulator(self):
         solver = self.simulation["solver"]
         lines = ["\n# --- Simulator ---"]
-        lines.append(f"world.set_t({self.simulation['startTime']!r})")
+        # Resident clocks and event counters start locally at zero. Only
+        # observations and progress carry the absolute source frame time.
+        origin = 0.0 if self.resident else self.simulation["startTime"]
+        lines.append(f"world.set_t({origin!r})")
         lines.append(f'sim = {solver}.Simulator(world, model)')
         lines.append("sim.initialize()\n")
         return "\n".join(lines)
@@ -574,7 +584,8 @@ class ECell4Parser:
         if self.resident:
             names = [sp["name"] for sp in self.species]
             interval = self.observers[number_index]["interval"]
-            lines += [f"    world, sim, number_observer, info = select_execution({self.executor!r}, ({cfg['randomSeed']} + run_i) % (2**31), model, world, sim, number_observer, {names!r}, {interval!r})",
+            frame_time = cfg["startTime"] if frame else None
+            lines += [f"    world, sim, number_observer, info = select_execution({self.executor!r}, ({cfg['randomSeed']} + run_i) % (2**31), model, world, sim, number_observer, {names!r}, {interval!r}, frame_time={frame_time!r})",
                       "    execution_runs.append(info)"]
         if save_rng:
             names = ", ".join(repr(sp["name"]) for sp in self.species)
@@ -592,8 +603,9 @@ class ECell4Parser:
             lines += ["        }", "    if run_i == 0:", "        positions_history.append(capture_snapshot())", "        history_times.append(float(sim.t()))"]
         if self.live_file:
             lines.append("    live_view.publish(run_i, sim.t(), world, positions_history, history_times)")
+        origin = 0.0 if self.resident else cfg["startTime"]
         lines += [f"    for step_i in range({steps}):",
-                  f"        target = sampling_time(sampling_config, step_i + 1, {cfg['startTime']!r})"]
+                  f"        target = sampling_time(sampling_config, step_i + 1, {origin!r})"]
         if self.resident:
             lines += ["        if info['actual'] != 'native':",
                       f"            if (step_i + 1) % {snapshot_stride}: continue",
@@ -618,13 +630,19 @@ class ECell4Parser:
         return "\n".join(lines)
 
     def _genCheckpointRun(self):
-        stochastic = self.simulation["solver"] != "ode"
+        stochastic = self.simulation["solver"] != "ode" and not self.resident
         lines = ["\n# --- Durable recovery checkpoints ---"]
         if stochastic:
             lines += [rng_script_source(), f"rng_store = RandomStateStore(directory={self.rng_directory!r})"]
         else:
             lines += ["rng_store = None"]
         lines += [checkpoint_script_source()]
+        if self.resident:
+            root = Path(__file__).resolve().parents[1] / "engine/backends"
+            folders = ([sys._MEIPASS] if hasattr(sys, "_MEIPASS") else
+                       [str(root / name) for name in ("resident", "cuda/resident")])
+            lines += ["import sys", f"sys.path[:0] = {folders!r}", "from resident_web import select_execution",
+                      "execution_runs = []"]
 
         def initialize_function(parser, name):
             setup = "\n".join([parser._genWorld(), parser._genStructures(), parser._genInitialConditions(),
@@ -637,11 +655,18 @@ class ECell4Parser:
             if frame.get("random_state") and frame.get("restore_random_state", True):
                 result.append(f"    rng_store.restore(world.rng(), {frame['random_state']!r})")
             index = next(i for i, o in enumerate(parser.observers) if o["type"] == "FixedIntervalNumberObserver")
-            result.append(f"    return world, sim, observers, obs_{index}")
+            if self.resident:
+                names = [s["name"] for s in parser.species]
+                interval = parser.observers[index]["interval"]
+                origin = parser.simulation["startTime"] if frame else None
+                result += [f"    run, _, _, _ = select_execution('cuda', ({seed} + run_i) % (2**31), model, world, sim, obs_{index}, {names!r}, {interval!r}, frame_time={origin!r})",
+                           "    return run, run, [], run"]
+            else:
+                result.append(f"    return world, sim, observers, obs_{index}")
             return result
 
         lines += initialize_function(self, "initialize_run")
-        if self.resume_checkpoint:
+        if self.resume_checkpoint and not self.resident:
             config = copy.deepcopy(self.raw)
             config["initial_state"] = self.resume_checkpoint["frame"]
             lines += initialize_function(ECell4Parser(config), "restore_run")
@@ -653,10 +678,31 @@ class ECell4Parser:
         request["simulation"].setdefault("solver", self.simulation["solver"])
         request["simulation"].setdefault("checkpoint_interval", 60)
         request["simulation"].setdefault("checkpoint_clock", "wall")
-        lines += [f"checkpoint_request = {request!r}", f"checkpoint_resume = {self.resume_checkpoint!r}",
+        if not self.resident and request["simulation"].get("spatiocyte_executor") == "cuda":
+            # Standalone Python exports run through the native API.
+            request["simulation"]["spatiocyte_executor"] = "native"
+        lines += [f"checkpoint_request = {request!r}"]
+        if self.resident and self.resume_checkpoint:
+            # Read the locked, validated generation as JSON. Embedding a long
+            # spatial history in Python source builds a huge syntax tree.
+            number = self.resume_checkpoint["sequence"]
+            path = Path(self.checkpoint_directory) / f"checkpoint-{number:012d}.json"
+            lines += [f"document = read_checkpoint_file(Path({str(path)!r}))",
+                      "checkpoint_resume = document['payload']",
+                      "cuda_history = document.get('cuda_history')",
+                      f"if checkpoint_resume['sequence'] != {number!r}: raise ValueError('Checkpoint generation changed')"]
+            if self.checkpoint_digest:
+                lines += [f"if document['sha256'] != {self.checkpoint_digest!r}: raise ValueError('Checkpoint changed during recovery')"]
+            lines += ["del document"]
+        else:
+            lines += [f"checkpoint_resume = {self.resume_checkpoint!r}"]
+        extra = ", cuda_runs=execution_runs" if self.resident else ""
+        if self.resident and self.resume_checkpoint:
+            extra += ", cuda_history=cuda_history"
+        lines += [
                   "world, sim, all_results, positions_history, history_times, rng_frames, checkpoint_status = run_checkpointed(",
                   "    checkpoint_request, initialize_run, restore_run, rng_store,",
-                  f"    {self.checkpoint_directory!r}, checkpoint_resume, {self.progress_file!r}{', live_view' if self.live_file else ''})"]
+                  f"    {self.checkpoint_directory!r}, checkpoint_resume, {self.progress_file!r}{', live_view' if self.live_file else ''}{extra})"]
         if stochastic:
             lines += ["rng_store.close()"]
         return "\n".join(lines)

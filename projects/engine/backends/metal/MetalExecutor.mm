@@ -18,8 +18,10 @@ void checkMetal(bool ok, const char* message, NSError* detail=nil) {
 class Dispatch final : public MetalExecutor {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLComputePipelineState> reserve,apply;
+    id<MTLComputePipelineState> reserve,apply,volumeReserve=nil,volumeApply=nil;
     id<MTLBuffer> slots,occupancy,locks,work;
+    std::vector<int> deferred;
+    bool cleanLocks=false;
     id<MTLBuffer> allocate(size_t size) {
         id<MTLBuffer> buffer=[device newBufferWithLength:size options:MTLResourceStorageModeShared];
         checkMetal(buffer!=nil,"Metal shared buffer unavailable");
@@ -40,6 +42,12 @@ public:
             checkMetal(reserve!=nil,"Metal reservation pipeline: ",failure);
             apply=[device newComputePipelineStateWithFunction:[library newFunctionWithName:@"apply_sites"] error:&failure];
             checkMetal(apply!=nil,"Metal application pipeline: ",failure);
+            if(volume_only(*v.m)) {
+                volumeReserve=[device newComputePipelineStateWithFunction:[library newFunctionWithName:@"reserve_volume"] error:&failure];
+                checkMetal(volumeReserve!=nil,"Metal volume reservation pipeline: ",failure);
+                volumeApply=[device newComputePipelineStateWithFunction:[library newFunctionWithName:@"apply_volume"] error:&failure];
+                checkMetal(volumeApply!=nil,"Metal volume application pipeline: ",failure);
+            }
             slots=allocate(size_t(v.m->capacity)*sizeof(Particle));
             occupancy=allocate(size_t(v.m->sites)*sizeof(int));
             locks=allocate(occupancy.length);
@@ -50,42 +58,60 @@ public:
     }
     Particle* particles() override {return static_cast<Particle*>(slots.contents);}
     int* owners() override {return static_cast<int*>(occupancy.contents);}
-    void dispatch(View v) override {
-        @autoreleasepool {
-            auto jobs=static_cast<Work*>(work.contents);
-            Parameters cfg=prepare(v,jobs);
-            if(!cfg.count)return;
-            id<MTLCommandBuffer> command=[queue commandBuffer];
-            checkMetal(command!=nil,"Metal command buffer unavailable");
+private:
+    template<class Config>
+    void submit(const Config& cfg, bool volume) {
+        id<MTLCommandBuffer> command=[queue commandBuffer];
+        checkMetal(command!=nil,"Metal command buffer unavailable");
+        if(!cleanLocks) {
             id<MTLBlitCommandEncoder> reset=[command blitCommandEncoder];
             checkMetal(reset!=nil,"Metal reset unavailable");
             [reset fillBuffer:locks range:NSMakeRange(0,locks.length) value:255];
             [reset endEncoding];
-            for(int stage=0;stage<2;++stage) {
-                id<MTLComputePipelineState> pipeline=stage?apply:reserve;
-                id<MTLComputeCommandEncoder> encoder=[command computeCommandEncoder];
-                checkMetal(encoder!=nil,"Metal encoder unavailable");
-                [encoder setComputePipelineState:pipeline];
-                [encoder setBuffer:work offset:0 atIndex:0];
-                [encoder setBuffer:locks offset:0 atIndex:1];
-                [encoder setBytes:&cfg length:sizeof(cfg) atIndex:2];
-                if(stage) {
-                    [encoder setBuffer:slots offset:0 atIndex:3];
-                    [encoder setBuffer:occupancy offset:0 atIndex:4];
-                }
-                NSUInteger width=std::min<NSUInteger>(256,pipeline.maxTotalThreadsPerThreadgroup);
-                [encoder dispatchThreadgroups:MTLSizeMake((cfg.count+width-1)/width,1,1)
-                        threadsPerThreadgroup:MTLSizeMake(width,1,1)];
-                [encoder endEncoding];
+        }
+        cleanLocks=false;
+        for(int stage=0;stage<2;++stage) {
+            id<MTLComputePipelineState> pipeline=volume ? (stage?volumeApply:volumeReserve) : (stage?apply:reserve);
+            id<MTLComputeCommandEncoder> encoder=[command computeCommandEncoder];
+            checkMetal(encoder!=nil,"Metal encoder unavailable");
+            [encoder setComputePipelineState:pipeline];
+            [encoder setBuffer:work offset:0 atIndex:0];
+            [encoder setBuffer:locks offset:0 atIndex:1];
+            [encoder setBytes:&cfg length:sizeof(cfg) atIndex:2];
+            if(stage) {
+                [encoder setBuffer:slots offset:0 atIndex:3];
+                [encoder setBuffer:occupancy offset:0 atIndex:4];
             }
-            [command commit];
-            [command waitUntilCompleted];
-            checkMetal(command.status==MTLCommandBufferStatusCompleted,"Metal execution failed: ",command.error);
+            NSUInteger width=std::min<NSUInteger>(256,pipeline.maxTotalThreadsPerThreadgroup);
+            [encoder dispatchThreadgroups:MTLSizeMake((cfg.count+width-1)/width,1,1)
+                    threadsPerThreadgroup:MTLSizeMake(width,1,1)];
+            [encoder endEncoding];
+        }
+        [command commit];
+        [command waitUntilCompleted];
+        checkMetal(command.status==MTLCommandBufferStatusCompleted,"Metal execution failed: ",command.error);
+        cleanLocks=volume;
+        ++steps;
+    }
+public:
+    void dispatch(View v) override {
+        @autoreleasepool {
+            // A support represented by a live slot needs the general semantics.
+            if(volumeReserve && !v.s->counts[v.m->sp[v.s->selected].location]) {
+                auto moves=static_cast<Move*>(work.contents);
+                const Diffusion cfg=prepare_volume(v,moves,deferred);
+                if(cfg.count)submit(cfg,true);
+                finish_volume(v,deferred);
+                return;
+            }
+            auto jobs=static_cast<Work*>(work.contents);
+            const Parameters cfg=prepare(v,jobs);
+            if(!cfg.count)return;
+            submit(cfg,false);
             // Winners commute with all earlier attempts. Complete the pending
             // suffix in logical order, checking original identities even when
             // an earlier reaction has consumed the attempted molecule.
             for(int i=0;i<cfg.count;++i)if(jobs[i].src>=0)apply_attempt(v,i);
-            ++steps;
         }
     }
 };

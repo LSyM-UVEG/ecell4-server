@@ -80,7 +80,17 @@ __device__ inline void index_change(const View& v,int sp,int i,bool add){
 __device__ inline int slot_by_rank(const View& v,int sp,int pick){
     const uint32_t* group=totals(v,sp);
     const int n=groups_for(v.s->high);
-    for(int g=0;g<n;++g){
+    // Load independent counts together. Locate the exact rank in slot
+    // order within the chosen chunk, including a short final chunk.
+    int g=0;
+    for(;g+16<=n;g+=16){
+        unsigned sum=0;
+#pragma unroll
+        for(int k=0;k<16;++k)sum+=group[g+k];
+        if(pick<int(sum))break;
+        pick-=int(sum);
+    }
+    for(;g<n;++g){
         const int size=group[g];
         if(pick>=size){pick-=size;continue;}
         const uint32_t* masks=bitmap(v,sp);
@@ -182,7 +192,17 @@ RH inline void unimolecular(const View& v,const Rule& r,Random& rng) {
     int j=empty_slot(v);if(j<0)return;
     clear(v,src);product(v,i,p,src,id);product(v,j,q,dst,id+1);
 }
+#ifdef __CUDACC__
+__device__ inline int* populations_changed(const View& v){
+    return v.active+2*v.m->capacity+2;
+}
+#endif
 RH inline void bimolecular(const View& v,int slot,int src,int dst,const Rule& rule) {
+#ifdef __CUDA_ARCH__
+    // A collision is the only way a parallel walk can change counts. Mark
+    // even failed encounters. Concurrent notifications are idempotent.
+    atomicExch(populations_changed(v),1);
+#endif
     const int p=rule.p;
     if(rule.q>=0){
         // A(3D) + B(2D) -> 2 B(2D). Only a volume walker can hit
@@ -211,19 +231,20 @@ RH inline void bimolecular(const View& v,int slot,int src,int dst,const Rule& ru
     if(s1!=location || out!=dst)clear(v,dst);
     product(v,slot,p,out,(v.s->event<<32)|uint64_t(slot+1));
 }
-RH inline void initialize_attempt(const View& v,int i) {
-    Attempt& a=v.a[i];a.pending=0;
-    if(v.p[i].species!=v.s->selected)return;
-    a.source=v.p[i].site;a.id=v.p[i].id;a.pending=1;
+// The CUDA volume specialization is dispatched only for rule-free models
+// with exclusively 3D walkers. Slots, identities and species stay fixed.
+template<bool diffusion=false>
+RH inline void prepare_attempt(const View& v,int i,Attempt& a) {
+    a.source=v.p[i].site;a.id=diffusion?0:v.p[i].id;a.pending=1;
     Random rng(v.s->seed,v.s->event,uint32_t(i));
     a.target=a.source;a.draw=0;a.span=2;
     const Species& walker=v.m->sp[v.s->selected];
-    if(walker.dimension==3){
+    if(diffusion || walker.dimension==3){
         int d=rng.index(12);
         a.target=v.neighbors[a.source*12+d];
         // Reserve the entire read set on possible recruitment contacts.
         // Use immutable geometry only: the occupant can change on retry.
-        if(walker.recruits && (!v.surface || (v.surface[a.source]&(1u<<d))))a.span=14;
+        if(!diffusion && walker.recruits && (!v.surface || (v.surface[a.source]&(1u<<d))))a.span=14;
     }
     else if(v.surface){
         uint32_t bits=v.surface[a.source];int n=bit_count(bits);
@@ -232,7 +253,14 @@ RH inline void initialize_attempt(const View& v,int i) {
     // This attempt owns a counter-addressed random stream. Preparing the draw
     // consumes precisely the same words after index(), including rejection.
     // Unused draws cannot advance another attempt or the event controller.
-    if(v.m->sp[v.s->selected].dimension==3||v.surface)a.draw=rng.uniform();
+    // At full acceptance the rule-free walk never consults this variate.
+    // A partial observation still uses the original counter and draw.
+    if(diffusion ? v.s->alpha<1 : (v.m->sp[v.s->selected].dimension==3||v.surface))
+        a.draw=rng.uniform();
+}
+RH inline void initialize_attempt(const View& v,int i) {
+    v.a[i].pending=0;
+    if(v.p[i].species==v.s->selected)prepare_attempt(v,i,v.a[i]);
 }
 RH inline int footprint(const View& v,int i,int d) {
     const Attempt& a=v.a[i];
@@ -240,12 +268,12 @@ RH inline int footprint(const View& v,int i,int d) {
     if(a.span==13)return v.neighbors[a.source*12+d-1];
     return d==1?a.target:v.neighbors[a.target*12+d-2];
 }
-RH inline void apply_attempt(const View& v,int i) {
-    const Attempt& a=v.a[i];
-    if(v.p[i].id!=a.id || v.p[i].species!=v.s->selected)return;
+template<bool diffusion=false>
+RH inline void apply_attempt(const View& v,int i,const Attempt& a) {
+    if(!diffusion && (v.p[i].id!=a.id || v.p[i].species!=v.s->selected))return;
     int src=a.source,dst=a.target;
     double draw=a.draw;
-    if(a.span==13) {
+    if(!diffusion && a.span==13) {
         Random rng(v.s->seed,v.s->event,uint32_t(i));
         int candidates[12],n=0;
         for(int d=0;d<12;++d){int t=v.neighbors[src*12+d];if(v.m->sp[species_at(v,t)].dimension<=2)candidates[n++]=t;}
@@ -259,6 +287,7 @@ RH inline void apply_attempt(const View& v,int i) {
         if(draw<=v.s->alpha){v.owner[src]=-b_sp-1;v.owner[dst]=i;v.p[i].site=dst;}
         return;
     }
+    if(diffusion)return;
     double acc=0;
     for(int j=0;j<v.m->rules;++j){const Rule& r=v.m->rr[j];
         if(r.order!=2 || !((r.a==a_sp&&r.b==b_sp)||(r.a==b_sp&&r.b==a_sp)))continue;
@@ -266,21 +295,60 @@ RH inline void apply_attempt(const View& v,int i) {
         if(acc>=draw){bimolecular(v,i,src,dst,r);return;}
     }
 }
+template<bool diffusion=false>
+RH inline void apply_attempt(const View& v,int i) {
+    apply_attempt<diffusion>(v,i,v.a[i]);
+}
+// The scalar reference sums in rule order. Even the cached path uses this
+// exact reduction, never a reassociated tree or a running floating delta.
+RH inline double total_propensity(const View& v) {
+    double total=0;
+    for(int r=0;r<v.m->rules;++r){
+        const Rule& rule=v.m->rr[r];
+        if(rule.order==1)total+=rule.k*v.s->counts[rule.a];
+    }
+    return total;
+}
+struct CalendarHint {
+    int step;
+    double earliest,log_survival;
+    bool valid_step;
+};
 // Controller executes on the CPU owner or GPU lane zero. Actual reaction
 // application remains on that executor; no event or neighbor round trips.
-RH inline void select_event(const View& v) {
+RH inline void select_event(const View& v,const double* cached_total=nullptr,
+                            const CalendarHint* hint=nullptr,int* rejected=nullptr) {
     State& s=*v.s;const Model& m=*v.m;s.selected=-1;
     if(s.error || s.event>=0xffffffffULL){s.error=s.error?s.error:4;s.done=1;return;}
     ++s.event;
     Random rng(s.seed,s.event,0xffffffffu);
     if(s.partial<0){
         int step=-1;double t=INFINITY;
-        for(int p=0;p<m.species;++p)if(s.next[p]<t){step=p;t=s.next[p];}
-        double total=0;for(int r=0;r<m.rules;++r)if(m.rr[r].order==1)total+=m.rr[r].k*s.counts[m.rr[r].a];
-        double reaction=total>0?s.time-log(1-rng.uniform())/total:INFINITY;
+        if(hint && hint->valid_step){
+            step=hint->step;
+            t=hint->earliest;
+        }else{
+            for(int p=0;p<m.species;++p)if(s.next[p]<t){step=p;t=s.next[p];}
+        }
+        const double total=cached_total?*cached_total:total_propensity(v);
+        const double reaction=total>0?s.time-(hint?hint->log_survival:log(1-rng.uniform()))/total:INFINITY;
         if(reaction<t&&reaction<=s.end){
+            // The prefetched clock used words 0 and 1 of this event. Replay
+            // them only when we need the subsequent channel/particle draws.
+            if(hint)rng.uniform();
             s.time=reaction;double x=rng.uniform()*total,acc=0;
-            for(int r=0;r<m.rules;++r)if(m.rr[r].order==1){acc+=m.rr[r].k*s.counts[m.rr[r].a];if(x<acc){unimolecular(v,m.rr[r],rng);break;}}
+            for(int r=0;r<m.rules;++r)if(m.rr[r].order==1){
+                acc+=m.rr[r].k*s.counts[m.rr[r].a];
+                if(!(x<acc))continue;
+                const Rule& rule=m.rr[r];
+                // For a single A -> B, success must consume A. A failed
+                // placement has scanned all neighbors and changed no slots.
+                const int before=rejected?s.counts[rule.a]:0;
+                unimolecular(v,rule,rng);
+                if(rejected && before==1 && rule.p>=0 && rule.q<0 && rule.p!=rule.a &&
+                   s.counts[rule.a]==1 && !s.error)*rejected=r;
+                break;
+            }
             register_species(v);return;
         }
         if(step>=0 && t<=s.end){s.time=t;s.selected=step;s.alpha=m.sp[step].alpha;s.next[step]+=m.sp[step].dt;return;}

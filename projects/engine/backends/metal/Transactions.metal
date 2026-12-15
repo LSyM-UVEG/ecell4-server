@@ -7,6 +7,8 @@ using namespace metal;
 // integer, stored as two 32-bit halves, high half first. No float rounding.
 struct Particle { int site, species; uint2 id; };
 struct Work { int src, dst; uint2 draw; };
+struct Move { int src, dst, slot; };
+struct Diffusion { int count, vacant; };
 struct Channel { int partner, product; uint2 threshold; };
 struct Parameters {
     int selected; uint event_id; int count; int channels;
@@ -14,6 +16,34 @@ struct Parameters {
 };
 inline bool accepts(uint2 draw, uint2 limit) {
     return draw.x<limit.x || (draw.x==limit.x && draw.y<=limit.y);
+}
+
+// Sources are unique and disjoint from the initially vacant destinations.
+// Reserve only destinations, always by original slot, never by arrival.
+kernel void reserve_volume(device const Move* moves [[buffer(0)]],
+                           device atomic_uint* locks [[buffer(1)]],
+                           constant Diffusion& cfg [[buffer(2)]],
+                           uint i [[thread_position_in_grid]]) {
+    if(i>=uint(cfg.count))return;
+    Move job=moves[i];
+    atomic_fetch_min_explicit(locks+job.dst,uint(job.slot),memory_order_relaxed);
+}
+
+kernel void apply_volume(device const Move* moves [[buffer(0)]],
+                         device atomic_uint* locks [[buffer(1)]],
+                         constant Diffusion& cfg [[buffer(2)]],
+                         device Particle* particles [[buffer(3)]],
+                         device int* owner [[buffer(4)]],
+                         uint i [[thread_position_in_grid]]) {
+    if(i>=uint(cfg.count))return;
+    Move job=moves[i];
+    if(atomic_load_explicit(locks+job.dst,memory_order_relaxed)!=uint(job.slot))return;
+    owner[job.src]=cfg.vacant;
+    owner[job.dst]=job.slot;
+    particles[job.slot].site=job.dst;
+    // The reserve encoder has completed. A losing lane can observe either
+    // the winner or this sentinel, neither of which equals its own slot.
+    atomic_store_explicit(locks+job.dst,~0u,memory_order_relaxed);
 }
 
 kernel void reserve_sites(device const Work* work [[buffer(0)]],

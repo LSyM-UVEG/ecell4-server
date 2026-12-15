@@ -171,7 +171,15 @@ class DistributionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Metal device"):
                 importer.validate(folder, resident)
             log.write_text("PASS metal {'metal_steps': 32}")
+            with self.assertRaisesRegex(ValueError, "volume restart"):
+                importer.validate(folder, resident)
+            log.write_text("PASS metal {'metal_steps': 32}\nPASS Metal volume and restart 51 28\n")
+            with self.assertRaisesRegex(ValueError, "HCP"):
+                importer.validate(folder, resident)
+            log.write_text(log.read_text() + "PASS Metal HCP 10\n")
             self.assertIn("metal", importer.validate(folder, resident)[2]["spatiocyte_executors"])
+            self.assertTrue(importer.validate(folder, resident)[2]["validation"]["metal_volume_restart"])
+            self.assertTrue(importer.validate(folder, resident)[2]["validation"]["metal_hcp"])
             wrong = copy.deepcopy(manifest); wrong['runtime_source_sha256']['server.py'] = 'different'
             with self.assertRaisesRegex(ValueError, 'source differs'):
                 importer.validate(folder, wrong)

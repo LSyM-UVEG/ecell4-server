@@ -51,8 +51,12 @@ def native_environment():
             "python": platform.python_version()}
 
 
+def has_exact_state(payload):
+    return bool(payload.get("native_state") or payload.get("resident_state"))
+
+
 def require_exact_environment(payload):
-    if not payload.get("native_state"):
+    if not has_exact_state(payload):
         raise ValueError("This legacy checkpoint does not contain native events and cannot be resumed exactly. Export it or recover it with the previous engine.")
     if payload.get("environment") != native_environment():
         raise ValueError("Exact recovery requires the same engine build, native library, Python version and platform that saved this checkpoint.")
@@ -155,9 +159,7 @@ def generations(directory):
                    if FILE_PATTERN.fullmatch(p.name) and not p.is_symlink()), reverse=True)
 
 
-def decode_checkpoint(document):
-    if not isinstance(document, dict) or document.get("format") not in (CHECKPOINT_FORMAT, LEGACY_CHECKPOINT_FORMAT):
-        raise ValueError("Unsupported checkpoint format")
+def _checked_payload(document):
     payload = document.get("payload")
     raw = encoded(payload)
     if len(raw) > MAX_CHECKPOINT_BYTES or hashlib.sha256(raw).hexdigest() != document.get("sha256"):
@@ -165,18 +167,65 @@ def decode_checkpoint(document):
     return payload
 
 
+def decode_checkpoint(document):
+    # Imports are self-contained. Never resolve a block named by an HTTP client.
+    if not isinstance(document, dict) or document.get("format") not in (CHECKPOINT_FORMAT, LEGACY_CHECKPOINT_FORMAT):
+        raise ValueError("Unsupported checkpoint format")
+    payload = _checked_payload(document)
+    if not isinstance(payload, dict) or "cuda_history" in payload:
+        raise ValueError("A portable checkpoint must include its history")
+    return payload
+
+
+def _read_manifest(path):
+    if path.is_symlink() or path.stat().st_size > MAX_CHECKPOINT_BYTES:
+        raise ValueError("Invalid checkpoint path or size")
+    document = json.loads(path.read_bytes())
+    if not isinstance(document, dict):
+        raise ValueError("Invalid checkpoint document")
+    if document.get("format") in (CHECKPOINT_FORMAT, LEGACY_CHECKPOINT_FORMAT):
+        decode_checkpoint(document)
+    else:
+        from cuda_history import FORMAT
+        if document.get("format") != FORMAT:
+            raise ValueError("Unsupported local checkpoint format")
+        payload = _checked_payload(document)
+        if not isinstance(payload, dict) or not payload.get("resident_state") or not payload.get("cuda_history"):
+            raise ValueError("Missing CUDA checkpoint state")
+    return document
+
+
+def read_checkpoint_file(path):
+    """Keep the manifest digest for the locked worker's second read."""
+    document = _read_manifest(path)
+    payload = document["payload"]
+    if "cuda_history" in payload:
+        from cuda_history import expand
+        document["payload"] = expand(path.parent, payload, MAX_CHECKPOINT_BYTES)
+        document["cuda_history"] = payload["cuda_history"]
+    return document
+
+
+def portable_checkpoint(document):
+    if "cuda_history" not in document:
+        return document
+    payload = document["payload"]
+    raw = encoded(payload)
+    if len(raw) > MAX_CHECKPOINT_BYTES:
+        raise ValueError("Portable JSON exceeds the 256 MiB limit. Local CUDA recovery is still available.")
+    return {"format": CHECKPOINT_FORMAT, "sha256": hashlib.sha256(raw).hexdigest(), "payload": payload}
+
+
 def read_latest(directory, validate=False):
     errors = []
     for path in generations(directory):
         try:
-            if path.stat().st_size > MAX_CHECKPOINT_BYTES:
-                raise ValueError("Checkpoint exceeds the 256 MiB limit")
-            document = json.loads(path.read_text(encoding="utf-8"))
-            payload = decode_checkpoint(document)
+            document = read_checkpoint_file(path)
+            payload = document["payload"]
             if validate:
                 validate_checkpoint(payload)
             return document, path, errors
-        except (OSError, ValueError, TypeError, KeyError) as error:
+        except (OSError, ValueError, TypeError, KeyError, IndexError, OverflowError) as error:
             errors.append(f"{path.name}: {error}")
     raise ValueError("No valid checkpoint is available" + (": " + "; ".join(errors) if errors else ""))
 
@@ -184,6 +233,7 @@ def read_latest(directory, validate=False):
 class CheckpointWriter:
     def __init__(self, directory):
         self.directory = Path(directory)
+        self.history = None
         previous = generations(directory)
         self.sequence = int(FILE_PATTERN.fullmatch(previous[0].name)[1]) if previous else 0
         self.status = {"job_id": self.directory.name, "directory": str(self.directory), "saved": False}
@@ -192,14 +242,24 @@ class CheckpointWriter:
         sequence = self.sequence + 1
         payload = {**payload, "job_id": self.directory.name, "sequence": sequence,
                    "created_at": datetime.now(timezone.utc).isoformat()}
+        format_name = CHECKPOINT_FORMAT if has_exact_state(payload) else LEGACY_CHECKPOINT_FORMAT
+        if payload.get("resident_state") is not None:
+            from cuda_history import compact, FORMAT
+            payload = compact(self.directory, payload, self.history, atomic_write, MAX_CHECKPOINT_BYTES)
+            format_name = FORMAT
         raw = encoded(payload)
-        format_name = CHECKPOINT_FORMAT if payload.get("native_state") else LEGACY_CHECKPOINT_FORMAT
-        document = encoded({"format": format_name, "sha256": hashlib.sha256(raw).hexdigest(), "payload": payload})
+        # Reuse the canonical serialization that was hashed.
+        document = (b'{"format":' + encoded(format_name) + b',"payload":' + raw
+                    + b',"sha256":"' + hashlib.sha256(raw).hexdigest().encode() + b'"}')
         if len(document) > MAX_CHECKPOINT_BYTES:
             raise ValueError("Checkpoint exceeds the 256 MiB limit; previous checkpoints are retained")
         path = self.directory / f"checkpoint-{sequence:012d}.json"
         atomic_write(path, document)
+        # If recovery skipped a corrupt generation (including a broken
+        # history block), never select that same manifest as the fallback.
+        last_good = self.status.get("sequence")
         self.sequence = sequence
+        self.history = payload.get("cuda_history")
         self.set_saved_status(payload, len(document))
         try:
             atomic_write(self.directory / "summary.json", encoded(self.status))
@@ -208,13 +268,17 @@ class CheckpointWriter:
         # Retain the previous checksum-valid generation, even if a newer old file
         # was damaged. A failed cleanup never invalidates the new commit.
         previous_valid = None
+        keep = [self.history] if self.history else []
         old_files = [old for old in generations(self.directory) if old != path]
         for old in old_files:
             try:
-                if old.stat().st_size <= MAX_CHECKPOINT_BYTES:
-                    decode_checkpoint(json.loads(old.read_text(encoding="utf-8")))
-                    previous_valid = old
-                    break
+                if last_good is not None and int(FILE_PATTERN.fullmatch(old.name)[1]) > last_good:
+                    continue
+                previous = _read_manifest(old)["payload"]
+                if "cuda_history" in previous:
+                    keep.append(previous["cuda_history"])
+                previous_valid = old
+                break
             except (OSError, ValueError, TypeError, KeyError):
                 pass
         for old in old_files:
@@ -224,14 +288,22 @@ class CheckpointWriter:
                 old.unlink()
             except OSError:
                 pass
+        if self.history:
+            try:
+                from cuda_history import prune
+                prune(self.directory, keep)
+            except OSError:
+                pass
         return self.status
 
     def set_saved_status(self, payload, size):
         config = payload["request"]["simulation"]
+        if self.history:
+            size += sum(b["bytes"] for b in self.history["blocks"])
         self.status.pop("error", None)
         self.status.update(saved=True, sequence=payload["sequence"], saved_at=payload["created_at"],
                            simulation_time=payload["frame"]["source_time"], run=payload["run_index"] + 1,
-                           complete=payload["complete"], size_bytes=size, exact=bool(payload.get("native_state")),
+                           complete=payload["complete"], size_bytes=size, exact=has_exact_state(payload),
                            solver=config["solver"], repeat_count=int(float(config.get("repeat_count", config.get("repeatCount", 1)))))
 
 
@@ -296,6 +368,58 @@ def sampling_source():
     return "import math\n" + inspect.getsource(snapshot_schedule) + "\n" + inspect.getsource(sampling_time)
 
 
+def validate_cuda_checkpoint(payload, cfg, run, step, stride, origin):
+    """Check the wire layout and cursor without initializing a CUDA context."""
+    import base64
+    import struct
+
+    saved = payload["resident_state"]
+    if (not isinstance(saved, dict) or payload.get("native_state") is not None
+            or cfg["solver"] != "spatiocyte" or cfg.get("spatiocyte_executor") != "cuda"
+            or cfg.get("save_random_state") or step % stride or payload["frame"].get("random_state")
+            or saved.get("version") != "resident-experimental-v1" or saved.get("backend") != "cuda"):
+        raise ValueError("Invalid CUDA checkpoint format or sampling boundary")
+    for key in ("model", "owners_sha256"):
+        if not re.fullmatch(r"[a-f0-9]{64}", saved[key]):
+            raise ValueError("Invalid CUDA checkpoint fingerprint")
+    _integer(saved["blocks"], "CUDA blocks", 2**31 - 1)
+    # ResidentCore.hpp State and Particle, little endian, no pointers.
+    layout = struct.Struct("<QQddd6i32i32i32d")
+    particle = struct.Struct("<iiQ")
+    raw = base64.b64decode(saved["state"], validate=True)
+    if len(raw) != layout.size:
+        raise ValueError("Invalid CUDA state length")
+    fields = layout.unpack(raw)
+    seed, event, elapsed, end, alpha, high, selected, partial, done, error, _ = fields[:11]
+    counts, active, due = fields[11:43], fields[43:75], fields[75:]
+    expected = sampling_time(cfg, step)
+    if (type(cfg.get("random_seed")) is not int or seed != (cfg["random_seed"] + run) % 2**31
+            or seed != saved["seed"] or event != saved["event"] or event >= 2**32
+            or (step == 0) != (event == 0) or not math.isfinite(alpha)
+            or elapsed != expected or end != elapsed or saved["time"] != elapsed
+            or payload["frame"]["source_time"] != origin + elapsed
+            or not 0 <= high <= 100000000 or not -1 <= selected < 32
+            or partial != -1 or done != 1 or error or any(x not in (0, 1) for x in active)
+            or any(math.isnan(x) or x < 0 for x in due)):
+        raise ValueError("Invalid CUDA checkpoint clock, seed, event or calendar")
+    slots = base64.b64decode(saved["slots"], validate=True)
+    if len(slots) != high * particle.size:
+        raise ValueError("Invalid CUDA checkpoint slot length")
+    observed = [0] * 32
+    for site, species, identity in particle.iter_unpack(slots):
+        if species == -1:
+            continue
+        if not 0 <= species < 32 or not 0 <= site < 100000000 or not identity:
+            raise ValueError("Invalid CUDA checkpoint particle")
+        observed[species] += 1
+    if tuple(observed) != counts:
+        raise ValueError("Invalid CUDA checkpoint population")
+    runs = payload["execution_runs"]
+    if (not isinstance(runs, list) or len(runs) != run or
+            any(not isinstance(item, dict) or item.get("actual") != "cuda" for item in runs)):
+        raise ValueError("Invalid CUDA checkpoint repeats")
+
+
 def validate_checkpoint(payload):
     """Validate imported JSON before constructing any native state."""
     from validation import validate_request
@@ -316,6 +440,11 @@ def validate_checkpoint(payload):
     frame = payload["frame"]
     current = _finite(frame["source_time"], "time")
     native = payload.get("native_state")
+    cuda = payload.get("resident_state") is not None
+    if cuda:
+        validate_cuda_checkpoint(payload, cfg, run, step, stride, source)
+    elif native is not None and cfg.get("spatiocyte_executor") == "cuda":
+        raise ValueError("A native checkpoint cannot resume on CUDA")
     if native is not None:
         if (not isinstance(native, dict) or native.get("format") != "ecell4-native-exact-v1"
                 or native.get("solver") != cfg["solver"] or native.get("time") != current
@@ -337,7 +466,7 @@ def validate_checkpoint(payload):
     restored_request["simulation"]["repeat_count"] = 1
     restored_request["initial_state"] = frame
     validate_request(restored_request)
-    if cfg["solver"] != "ode" and (not frame.get("random_state") or frame.get("restore_random_state") is not True):
+    if not cuda and cfg["solver"] != "ode" and (not frame.get("random_state") or frame.get("restore_random_state") is not True):
         raise ValueError("A stochastic checkpoint must contain the random state")
     names = [re.sub(r"[^a-zA-Z0-9_]", "_", s.get("name") or s["id"]) for s in request["species"]]
     def rows(data):
@@ -370,6 +499,11 @@ def validate_checkpoint(payload):
     _integer(observer["num_steps"], "observer steps", 2**63 - 1)
     if observer["num_steps"] != len(observer["data"]) or observer["count"] > math.ceil(duration / expected_dt) + 2:
         raise ValueError("Invalid checkpoint observer cursor")
+    if cuda:
+        if (observer["count"] != len(observer["data"]) or not observer["data"]
+                or any(not same_time(row[0], source + i * expected_dt)
+                       for i, row in enumerate(observer["data"]))):
+            raise ValueError("Invalid CUDA checkpoint observation cursor")
     next_observation = observer["origin"] + observer["count"] * expected_dt
     if observer["count"] and next_observation < current and not same_time(next_observation, current):
         raise ValueError("Checkpoint observer would replay past samples")
@@ -431,16 +565,22 @@ def restore_number_observer(state, names):
     return observer
 
 
-def run_checkpointed(request, initialize_run, restore_run, rng_store, directory, resume, progress_file, live_view=None):
+def run_checkpointed(request, initialize_run, restore_run, rng_store, directory, resume, progress_file, live_view=None,
+                     cuda_runs=None, cuda_history=None):
     import ecell4_base as native
     from ecell4_base.core import Species
     import numpy as np
     cfg = request["simulation"]
+    cuda = cuda_runs is not None
     environment = native_environment()
     if environment["native_format"] != "ecell4-native-exact-v1":
         raise ValueError("Update the native engine to use exact checkpoints")
     if resume:
         require_exact_environment(resume)
+        if cuda != ("resident_state" in resume):
+            raise ValueError("Recovery executor differs from the original simulation")
+        if cuda:
+            cuda_runs.extend(resume["execution_runs"])
     spatial = cfg["solver"] == "spatiocyte"
     stochastic = cfg["solver"] != "ode"
     save_rng = cfg.get("save_random_state", False)
@@ -454,18 +594,20 @@ def run_checkpointed(request, initialize_run, restore_run, rng_store, directory,
     if directory is None:  # Standalone exported script, with no HTTP server to own its lock.
         directory = create_job()
         with lock_job(directory):
-            return run_checkpointed(request, initialize_run, restore_run, rng_store, directory, resume, progress_file, live_view)
+            return run_checkpointed(request, initialize_run, restore_run, rng_store, directory, resume, progress_file,
+                                    live_view, cuda_runs, cuda_history)
     directory = Path(directory)
     writer = CheckpointWriter(directory)
     continuing_in_place = resume is not None and resume.get("job_id") == directory.name and writer.sequence > 0
     if continuing_in_place:
+        writer.history = cuda_history
         checkpoint_path = directory / f"checkpoint-{resume['sequence']:012d}.json"
         writer.set_saved_status(resume, checkpoint_path.stat().st_size)
     print(f"Recovery checkpoints: {directory}", flush=True)
     started = time.monotonic()
     previous_elapsed = resume["elapsed_seconds"] if resume else 0.0
     completed = [np.array(rows) for rows in resume["completed_results"]] if resume else []
-    positions = copy.deepcopy(resume["positions_history"]) if resume else []
+    positions = list(resume["positions_history"]) if resume else []
     history_times = list(resume["history_times"]) if resume else []
     rng_frames = copy.deepcopy(resume["rng_frames"]) if resume else []
     checkpoint_seconds = 0.0
@@ -488,7 +630,18 @@ def run_checkpointed(request, initialize_run, restore_run, rng_store, directory,
     for run_i in range(resume["run_index"] if resume else 0, repeats):
         continuing = resume is not None and run_i == resume["run_index"]
         report(run_i, resume["frame"]["source_time"] if continuing else origin, "initializing")
-        if continuing:
+        if cuda:
+            world, sim, observers, number_observer = initialize_run(run_i)
+            first_step = resume["step_index"] if continuing else 0
+            if continuing:
+                sim.restore_recovery(resume["resident_state"], list(resume["number_observer"]["data"]))
+                actual = sim.snapshot_positions()
+                for species, name in zip(request["species"], names):
+                    if actual[name] != resume["frame"]["positions"][species["id"]]:
+                        raise ValueError("Restored CUDA positions differ from the checkpoint")
+                if run_i == 0 and actual != positions[-1]:
+                    raise ValueError("Restored CUDA positions differ from the spatial history")
+        elif continuing:
             world, sim, observers, number_observer = restore_run(run_i)
             if spatial:
                 native.restore_checkpoint(sim, resume["native_state"], names)
@@ -507,6 +660,8 @@ def run_checkpointed(request, initialize_run, restore_run, rng_store, directory,
             first_step = 0
 
         def capture_positions():
+            if cuda:
+                return sim.snapshot_positions()
             return {name: [list(p[1].position()) for p in world.list_particles(Species(name))] for name in names}
 
         def capture_rng_frame():
@@ -541,17 +696,24 @@ def run_checkpointed(request, initialize_run, restore_run, rng_store, directory,
                          "counts": {s["id"]: world.get_value(Species(name)) if not stochastic else world.num_molecules(Species(name))
                                     for s, name in zip(request["species"], names)}}
                 if spatial:
-                    points = capture_positions()
+                    points = positions[-1] if cuda and run_i == 0 else capture_positions()
                     frame.update(positions={s["id"]: points[name] for s, name in zip(request["species"], names)},
-                                 voxel_radius=float(world.voxel_radius()))
-                if stochastic:
+                                 voxel_radius=float(sim.engine.prepared.radius if cuda else world.voxel_radius()))
+                if stochastic and not cuda:
                     frame.update(random_state=rng_store.capture(world.rng()), restore_random_state=True)
+                if cuda:
+                    data = sim.data()
+                    observer = dict(origin=origin, dt=sim.interval, count=len(data), num_steps=len(data), data=data)
+                    state = dict(resident_state=sim.recovery_state(), execution_runs=cuda_runs)
+                else:
+                    observer = capture_number_observer(number_observer)
+                    state = dict(native_state=native.capture_checkpoint(sim))
                 writer.save({"request": request, "frame": frame, "run_index": run_i, "step_index": step_index,
-                             "native_state": native.capture_checkpoint(sim), "environment": environment,
+                             **state, "environment": environment,
                              "resume_dirty": resume_dirty,
                              "steps": steps, "complete": run_i == repeats - 1 and step_index == steps,
-                             "completed_results": [rows.tolist() for rows in completed],
-                             "number_observer": capture_number_observer(number_observer),
+                             "completed_results": completed if cuda else [rows.tolist() for rows in completed],
+                             "number_observer": observer,
                              "positions_history": positions, "history_times": history_times, "rng_frames": rng_frames,
                              "elapsed_seconds": previous_elapsed + time.monotonic() - started})
             except (OSError, ValueError, RuntimeError) as error:
@@ -563,6 +725,24 @@ def run_checkpointed(request, initialize_run, restore_run, rng_store, directory,
         first_dirty = resume["resume_dirty"] if continuing else True
         if not (continuing and continuing_in_place):
             save(first_step, force=True, resume_dirty=first_dirty)
+        if cuda:
+            # Only save after an existing observation. A new deadline passed
+            # into the solver would create a partial walk and change Philox.
+            for step in range(first_step + stride, steps + 1, stride):
+                sim.advance_to(sampling_time(cfg, step))
+                if run_i == 0:
+                    positions.append(capture_positions())
+                    history_times.append(sim.t())
+                save(step, force=step == steps)
+                if live_view:
+                    live_view.publish(run_i, sim.t(), world, positions, history_times)
+                report(run_i, sim.t())
+            completed.append(np.array(sim.data()))
+            sim.finish()
+            if continuing and first_step == steps:
+                sim.info["blocks"] = resume["resident_state"]["blocks"]
+            cuda_runs.append(sim.info)
+            continue
         for step_i in range(first_step, steps):
             target = sampling_time(cfg, step_i + 1, origin)
             dirty = first_dirty if step_i == first_step else True

@@ -2,6 +2,7 @@
 import ctypes
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 
@@ -72,9 +73,26 @@ def verify(url):
     config.update(spatiocyte_executor="threads")
     assert stream(url, body)[-1]["type"] == "error"
     print("RESIDENT VERIFIED", executors, flush=True)
+    return executors
+
+
+def verify_metal_calendar(binary, folder):
+    # Exercise the actual embedded dylib, without allowing an environment
+    # override to substitute a development build or skip the GPU checks.
+    env = os.environ.copy()
+    for name in ("RESIDENT_NO_GPU", "LSYM_RESIDENT_LIBRARY"):
+        env.pop(name, None)
+    tests = Path(__file__).resolve().parents[2] / "engine/tests"
+    for suite in ("calendar", "volume_validation"):
+        env["RESIDENT_OUTPUT"] = str(folder / (suite + ".json"))
+        subprocess.run([str(binary), str(tests / f"resident_{suite}_sim.py")],
+                       env=env, check=True, timeout=300)
 
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp:
-        with running_engine(Path(sys.argv[1]).resolve(), ["--port", "0"], Path(temp), "resident") as engine:
-            verify(engine)
+        binary = Path(sys.argv[1]).resolve()
+        with running_engine(binary, ["--port", "0"], Path(temp), "resident") as engine:
+            executors = verify(engine)
+        if "metal" in executors:
+            verify_metal_calendar(binary, Path(temp))

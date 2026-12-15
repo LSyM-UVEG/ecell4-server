@@ -22,9 +22,12 @@ def main(folder):
                                     stdout=log, stderr=subprocess.STDOUT)
         print(log_path.read_text(errors="replace"), flush=True)
         result.check_returncode()
+    resident_log = (folder / "clean-verify_resident_http.log").read_text(errors="replace")
     record = {"sha256": report["sha256"], "architecture": platform.machine(),
               "backend": report.get("backend", "canonical"), "macos_version": platform.mac_ver()[0],
-              "metal_device_tested": "PASS metal " in (folder / "clean-verify_resident_http.log").read_text(),
+              "metal_device_tested": "PASS metal " in resident_log,
+              "metal_volume_restart": "PASS Metal volume and restart " in resident_log,
+              "metal_hcp": "PASS Metal HCP " in resident_log,
               "platform": platform.platform(), "checks": checks, "status": "passed"}
     (folder / "clean-verification.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     with tarfile.open(folder / (report["filename"] + '.tar.gz'), 'w:gz') as archive:

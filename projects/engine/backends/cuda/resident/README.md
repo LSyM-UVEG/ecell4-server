@@ -24,6 +24,8 @@ El grupo de coordinadores se reutiliza entre observaciones y se limita al númer
 
 ## Decisiones de ejecución
 
+- Desde `20261214-filament-native`, la preparación de `CurvedFilament` y `FilamentPath` utiliza [C++17 y std::thread](ResidentFilament.hpp) en Windows y Linux. El cálculo se realiza en CPU antes de elegir el ejecutor de simulación. Se conserva la inserción serial en el mundo nativo y se resuelven los casos numéricos dudosos con el muestreador original. La caché de cada script guarda hasta cuatro geometrías de 4 MiB cada una. No almacena los mundos ni sus partículas.
+- `ECELL_FILAMENT_THREADS` fija de 1 a 256 hilos para esta fase. El valor predeterminado es el menor entre cuatro y el número de procesadores lógicos disponibles. `ECELL_FILAMENT_BACKEND=python` permite repetir la preparación con el código anterior. Véanse [pruebas, límites y mediciones](../../../../../docs/filament-native-20261214.md).
 - Datos planos de partículas y ocupación; geometría HCP de doce vecinos cargada una vez. No se devuelven vecinos a la CPU para resolver movimientos.
 - Un controlador GPU elige los eventos y aplica las reacciones unimoleculares. Con un bloque el modelo y el calendario se alojan en memoria compartida. Con varios bloques cada uno conserva una copia del modelo inmutable y todos comparten un calendario en memoria global.
 - La GPU construye un índice de especies y vacantes al empezar cada lanzamiento. Agrupa las ranuras de 256 en 256 y mantiene ocho máscaras de 32 bits por grupo completo. Las reacciones actualizan únicamente las entradas afectadas. La selección por rango y la reutilización del primer hueco siguen el orden de ranura de la referencia CPU.
@@ -43,7 +45,9 @@ La conversión admite un único espacio HCP estático a tiempo cero, dimensiones
 
 Se rechazan orden cero, A+B→C+D fuera de ese caso específico, productos estructurales, estructuras móviles, múltiples espacios y valores cinéticos inválidos. El argumento `periodic` debe describir la geometría suministrada; la geometría convertida se contrasta con vecinos del mundo nativo. Los casos de pared reflectante también se comprueban directamente en el ejecutor plano.
 
-La implementación `resident-experimental-v1-opt3b` puede repartir **un mundo entre varios bloques**. Con `blocks=0` se considera la especie móvil más numerosa al inicio de cada intervalo. Para el reclutamiento de superficie se suma la población móvil de todas las especies, porque los contactos redistribuyen las moléculas entre volumen, membrana y complejos. Se solicitan 1, 8, 16 o 32 bloques a partir de 0, 1024, 2048 o 4096 partículas respectivamente, con el límite de multiprocesadores y ocupación cooperativa del dispositivo. Los lotes y las tarjetas sin lanzamiento cooperativo usan un bloque por mundo. La heurística se midió en una RTX 4070 con `lanes=256`. Es independiente de la selección de ejecutor en la web. Para el modelo MinDE con sitios de superficie explícitos se debe seleccionar **CUDA** en **EJECUTAR**. El modo automático conserva la canónica en ese modelo.
+El ejecutor residente puede repartir **un mundo entre varios bloques**. Con `blocks=0` se considera la especie móvil más numerosa al inicio de cada intervalo. Para el reclutamiento de superficie se suma la población móvil de todas las especies, porque los contactos redistribuyen las moléculas entre volumen, membrana y complejos. Se solicitan 1, 8, 16 o 32 bloques a partir de 0, 1024, 2048 o 4096 partículas respectivamente, con el límite de multiprocesadores y ocupación cooperativa del dispositivo. Los lotes y las tarjetas sin lanzamiento cooperativo usan un bloque por mundo. La heurística se midió en una RTX 4070 con `lanes=256`. Es independiente de la selección de ejecutor en la web. Para el modelo MinDE con sitios de superficie explícitos se debe seleccionar **CUDA** en **EJECUTAR**. El modo automático conserva la canónica en ese modelo.
+
+En opt4, cuando hay un hilo por ranura, la propuesta inicial se conserva localmente hasta comprobar la reserva. Se guarda en la cola solo si hay conflicto. El primer warp puede resolver colas de hasta 32 reintentos sin reunir a todos los bloques en cada ronda. Se conservan las prioridades por ranura, las reservas del vecindario y los sorteos de Philox. Para reproducir las medidas y verificar los resultados, véase el [perfil de CUDA y las pruebas de opt4](../../../../../docs/cuda-walk-20261214.md).
 
 Para comparar ejecuciones, `blocks=1` fuerza un solo bloque y `blocks=8` solicita exactamente ocho bloques. Se rechazan solicitudes cooperativas sobre CPU, lotes de varios mundos o por encima del límite de residencia. `sim.last_blocks` indica el último reparto utilizado y vale cero en CPU o antes de la primera ejecución. El controlador sigue aplicando los eventos unimoleculares en orden. Los bloques cooperan en difusión, reacciones de encuentro, reservas, compactación y recuentos. Solo vuelven a la cola los intentos que encontraron conflictos.
 
@@ -52,6 +56,40 @@ La preparación de la red HCP usa C++ con `geometry_threads` hilos de la bibliot
 El adaptador web agrupa de 1 a 256 observaciones de recuentos con `sim.sample_counts(times)`. C++ valida todos los tiempos antes de avanzar y devuelve una matriz en el orden de `prepared.names`. Cada instante conserva su avance físico, incluidos los pasos parciales y los límites de cuadros que no coinciden con un recuento. Cada observación CUDA sigue requiriendo un lanzamiento y su cabecera de estado. Las partículas se descargan al pedir posiciones o un checkpoint. Los observadores incompatibles requieren el motor nativo. Pedir CUDA sin controlador NVIDIA produce un error explícito.
 
 Los checkpoints verifican versión, plataforma, ejecutor, geometría, ocupación, identificadores, recuentos y calendario antes de restaurar. No se promete continuación exacta entre plataformas, aunque los casos comprobados coincidan, ni con checkpoints de la canónica.
+
+## Calendario de eventos en CUDA
+
+En `resident-experimental-v1-opt5` el primer warp compara los tiempos de hasta 32 especies y conserva el desempate por menor índice. Prepara los logaritmos de los sorteos de reloj por número de evento. El controlador conserva la decisión entre reacción y difusión y el orden de las operaciones de coma flotante. Las propensiones se vuelven a sumar cuando una reacción puede haber cambiado la población. Los pasos parciales y los eventos consecutivos mantienen la ruta escalar.
+
+El estado auxiliar se reconstruye al iniciar cada lanzamiento. Se conserva el formato de checkpoint v1. Véanse el [perfil, los controles de regresión y las instrucciones de reproducción](../../../../../docs/cuda-calendar-20261214.md).
+
+## Reintentos locales en CUDA
+
+En `resident-experimental-v1-opt6`, una única propuesta pendiente se aplica directamente. Un warp resuelve hasta 32 reintentos. Si caben en un bloque, los demás bloques pueden esperar al siguiente evento sin participar en cada ronda. El índice original de la partícula determina quién gana cada conflicto. El orden de llegada de los hilos a la cola carece de efecto sobre el resultado. Se conservan las reservas de 64 bits, el vecindario de cada reacción y los checkpoints v1. Véanse el [perfil de reintentos y las pruebas de opt6](../../../../../docs/cuda-reservations-20261214.md).
+
+## Pasos completos en un bloque CUDA
+
+En `resident-experimental-v1-opt7` el primer bloque puede encadenar pasos de difusión y reacciones sin despertar a toda la rejilla en cada evento. La especie elegida debe caber en el bloque y tener como máximo 256 partículas. El índice abarca hasta 8.192 ranuras. Las reacciones invalidan las listas locales aunque el recuento final de la especie se mantenga. Cada lanzamiento reconstruye el índice a partir de las ranuras, también al reanudar un checkpoint v1.
+
+La ruta cooperativa general atiende los pasos mayores y los bloques de más de 512 hilos. Los lotes de mundos independientes siguen usando un bloque por mundo. Véanse la [medición frente a opt6 y las comprobaciones de opt7](../../../../../docs/cuda-local-walk-20261214.md).
+
+## Poblaciones grandes en CUDA
+
+En `resident-experimental-v1-opt8`, cuando un solo mundo supera las 8.192 partículas móviles de referencia y estas ocupan al menos una cuarta parte de las ranuras, la selección automática intenta cubrir todas las ranuras con un hilo por ranura. La referencia es la especie móvil más numerosa o el total móvil si hay reclutamiento. Se consulta la ocupación real de los kernels cooperativos. Si la rejilla ampliada no cabe, se limita su tamaño a un bloque por multiprocesador y a la capacidad disponible. Se respetan los tamaños explícitos y se mantiene un bloque por mundo en los lotes.
+
+Al recorrer más ranuras que hilos, el primer pase cooperativo congela la pertenencia a la especie en una máscara de 32 bits por grupo de 32 ranuras. Las reacciones posteriores pueden modificar el índice vivo sin alterar la lista de intentos pendientes. Se reutiliza el espacio de las colas. El orden de resolución sigue dependiendo de la ranura original y la selección por rango omite grupos completos sin cambiar el sorteo. Los checkpoints v1 conservan su formato.
+
+Véanse el [protocolo](../../../../../docs/cuda-large-walk-protocol.json) y la [comparación de opt8 con opt7](../../../../../docs/cuda-large-walk-20261214.md).
+
+En `resident-experimental-v1-opt10`, CUDA selecciona automáticamente un kernel cooperativo de difusión cuando el modelo carece de reglas y todas sus especies móviles se desplazan en 3D. Admite partículas inmóviles y varios relojes de difusión. Cada bloque calcula los mismos eventos y solo el primero publica el calendario. Los modelos con reacciones, incluso si una regla carece de reactivos en ese instante, mantienen el planificador general. Los lotes y los lanzamientos de un bloque conservan su ejecución anterior. Véanse las [mediciones y pruebas de opt10](../../../../../docs/cuda-diffusion-20261214.md).
+
+## Reacciones individuales bloqueadas en CUDA
+
+En `resident-experimental-v1-opt9`, si solo hay una molécula A y falla su conversión en B porque no queda un sitio compatible, la GPU puede anticipar hasta 32 relojes y elecciones de canal en paralelo. Se aplica únicamente a A → B con especies distintas. Cualquier otra molécula de A podría tener un vecino libre, así que para dos o más se conserva la búsqueda individual.
+
+El primer hilo aplica en orden los tiempos de la secuencia de rechazos. Cada intento conserva su identificador Philox y su redondeo. La secuencia termina antes del siguiente canal, de la siguiente difusión o al alcanzar el límite de observación. En caso de empate la difusión mantiene la prioridad. Los datos anticipados no se incluyen en el checkpoint porque se deducen del contador de eventos. Los checkpoints exactos siguen asociados al ejecutable que los escribió.
+
+El [informe de opt9](../../../../../docs/cuda-wt-20261214.md) detalla las mediciones de `spatiocyte_wt`, los controles y los límites.
 
 ## Construcción y validación
 

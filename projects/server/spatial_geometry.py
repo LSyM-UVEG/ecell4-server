@@ -176,7 +176,7 @@ class CurvedFilamentGeometry:
         empty = Sphere(Real3(*(edges*2)), r)
         world.add_structure(volume, empty)
         world.add_structure(surface, empty.surface())
-        # The optional C++ extension only classifies the static geometry.
+        # Native helpers classify the geometry and can insert both ordered pools.
         # Standalone exports retain the original independent Python path.
         import os
         if os.getenv("ECELL_FILAMENT_BACKEND", "auto") != "python":

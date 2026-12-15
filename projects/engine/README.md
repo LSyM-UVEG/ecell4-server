@@ -6,8 +6,14 @@
   Spatiocyte oficial de E-Cell con nuestras modificaciones mantenidas en SVN.
 - **Multihilo CPU:** `backends/threads/`, implementación revisada con `std::thread`
   para preparar vecindades 2D/3D y umbrales de reacción, seleccionable al compilar.
-- **CUDA:** `backends/cuda/`, vecindades y umbrales de reacción en GPU NVIDIA;
-  RNG, movimientos y aplicación de reacciones mantienen el orden canónico en CPU.
+- **CUDA** en `backends/cuda/` tiene dos rutas. La nativa prepara vecindades y
+  umbrales en GPU y mantiene el orden canónico en CPU. El [motor residente](backends/cuda/resident/README.md)
+  ejecuta también la difusión, las reacciones y el generador Philox en GPU.
+
+La [batería de diez simulaciones independientes de MinDE](../../docs/resident-diversity-20261214.md)
+se ejecuta desde la raíz con `python -B projects/engine/tests/run_resident_diversity.py`.
+Añadir `--full` para contrastar las medias con la canónica y medir los tres
+ejecutables. Se necesitan los tres paquetes de la plataforma y una GPU NVIDIA.
 
 La canónica se conserva como referencia al desarrollar las otras dos variantes.
 La base actualmente incorporada es el sdist oficial `ecell4_base 2.1.2`; el

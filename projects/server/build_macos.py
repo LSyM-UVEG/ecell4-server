@@ -104,7 +104,11 @@ def build(args):
               "backend": backend, "startup": json.loads((folder / "banner.json").read_text()),
               "checks": ["verify_startup_banner", *CHECKS], "runtime": runtime,
               "metal_shader_compiled": tool.returncode == 0,
-              "resident_check": (folder / "verify_resident_http.log").read_text(errors="replace")[-512:],
+              # Server shutdown logs can outlive the test output. Keep the
+              # actual evidence even if it is more than 512 bytes from EOF.
+              "resident_check": "\n".join(line for line in
+                  (folder / "verify_resident_http.log").read_text(errors="replace").splitlines()
+                  if line.startswith(("PASS ", "HCP median seconds ", "NO METAL DEVICE", "RESIDENT VERIFIED"))),
               "resident_sources": {p.relative_to(backends).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
                                    for p in [*backends.glob("metal/*.hpp"), backends / "metal/MetalExecutor.mm",
                                              backends / "metal/Transactions.metal", backends / "resident/resident_web.py",

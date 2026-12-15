@@ -24,6 +24,7 @@ def main():
     configure_temporary_storage()
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--engine-wheel", type=Path, required=True)
+    cli.add_argument("--filament-library", type=Path, help="Prebuilt LSyM batch extension for this wheel")
     cli.add_argument("--build-dir", type=Path, required=True)
     args = cli.parse_args()
     if sys.version_info[:2] != (3, 11):
@@ -50,6 +51,11 @@ def main():
     command = ["-m", "PyInstaller", "--name", name, "--onefile", "--clean", "--noconfirm",
                "--distpath", folder / "dist", "--workpath", folder / "work", "--specpath", folder,
                "--collect-all", "ecell4", "--collect-all", "ecell4_base", "--copy-metadata", "h5py"]
+    if args.filament_library:
+        companion = {"win32": "_lsym_filament.pyd", "linux": "_lsym_filament.so"}.get(sys.platform)
+        if args.filament_library.name != companion:
+            cli.error("Incorrect filament extension for this platform")
+        command.extend(["--add-binary", str(args.filament_library.resolve(strict=True)) + os.pathsep + "."])
     for path in [SERVER / (module + ".py") for module in ("storage_paths", "rng_state", "checkpoints", "live_results")]:
         command.extend(["--add-data", str(path) + os.pathsep + "."])
     command.extend(["--add-binary", str(folder / "resident" / library) + os.pathsep + ".",

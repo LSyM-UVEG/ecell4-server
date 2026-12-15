@@ -38,7 +38,7 @@ def verify(binary, source_dir):
     archive = CArchiveReader(str(binary))
     pyz = archive.open_embedded_archive("PYZ.pyz")
     modules = {}
-    for module in ("server", "parser", "validation", "engine_startup", "rng_state", "checkpoints", "live_results", "spatial_geometry", "saved_results", "storage_paths"):
+    for module in ("server", "parser", "validation", "engine_startup", "rng_state", "checkpoints", "cuda_history", "live_results", "spatial_geometry", "saved_results", "storage_paths"):
         code = marshal.loads(archive.extract(module)) if module == "server" else pyz.extract(module)
         source = (source_dir / (module + ".py")).read_bytes()
         expected = compile(source, module + ".py", "exec", dont_inherit=True, optimize=0)
@@ -49,6 +49,19 @@ def verify(binary, source_dir):
     assert archive.extract("checkpoints.py") == (source_dir / "checkpoints.py").read_bytes(), "Standalone checkpoint helper differs from the shared source"
     assert archive.extract("live_results.py") == (source_dir / "live_results.py").read_bytes(), "Live display helper differs from the shared source"
     assert archive.extract("storage_paths.py") == (source_dir / "storage_paths.py").read_bytes()
+    companion = "_lsym_filament.pyd" if binary.suffix == ".exe" else "_lsym_filament.so"
+    if "resident-build.json" in archive.toc:
+        descriptor = json.loads(archive.extract("resident-build.json"))
+        if "filament_sha256" in descriptor or companion in archive.toc:
+            assert archive.toc[companion][-1] == "b", "Filament extension must be a binary"
+            assert hashlib.sha256(archive.extract(companion)).hexdigest() == descriptor["filament_sha256"]
+            backends = source_dir.parent / "engine/backends"
+            for name in ("resident/FilamentBulk.cpp", "resident/build_filament_bulk.py",
+                         "cuda/resident/lsym_resident.py", "resident/resident_web.py"):
+                source = (backends / name).read_bytes()
+                assert hashlib.sha256(source).hexdigest() == descriptor["sources"][name], name
+                if name.endswith(".py") and not name.endswith("build_filament_bulk.py"):
+                    assert archive.extract(Path(name).name) == source, name
     versions = {}
     for package in ("ecell4", "ecell4_base", "h5py"):
         entry = next(n for n in archive.toc

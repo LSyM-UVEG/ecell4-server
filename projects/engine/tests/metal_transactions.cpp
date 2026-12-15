@@ -14,6 +14,7 @@ using atomic_uint=unsigned;
 constexpr int memory_order_relaxed=0;
 inline uint atomic_load_explicit(uint* p,int){return *p;}
 inline void atomic_fetch_min_explicit(uint* p,uint i,int){*p=std::min(*p,i);}
+inline void atomic_store_explicit(uint* p,uint i,int){*p=i;}
 struct alignas(8) uint2 {
     uint x,y;
     uint2()=default;
@@ -27,6 +28,76 @@ struct alignas(8) uint2 {
 #undef kernel
 #undef device
 #undef constant
+}
+
+// Execute the literal volume kernels in different orders, keeping locks alive
+// across events. The reference uses the generic, ordered CPU implementation.
+template<int n,int sites>
+void volume_test(std::mt19937& rng, bool exhaustive, int trials) {
+    using namespace resident;
+    static_assert(sizeof(shader::Diffusion)==sizeof(metal_abi::Diffusion),"diffusion ABI");
+    static_assert(sizeof(shader::Move)==sizeof(metal_abi::Move),"move ABI");
+    Model m{};m.species=5;m.capacity=sites;m.sites=sites;
+    for(auto& sp:m.sp){sp.dimension=3;sp.dt=INFINITY;}
+    m.sp[2].dt=.125;m.sp[3].dt=.25;m.sp[4].dimension=2;
+    assert(metal_abi::volume_only(m));
+    m.rules=1;
+    assert(!metal_abi::volume_only(m)); // Even a dormant rule excludes it.
+    m.rules=0;m.sp[4].dt=.5;
+    assert(!metal_abi::volume_only(m));
+    m.sp[4].dt=INFINITY;
+    State s{};s.high=n;s.seed=UINT64_MAX;
+    std::array<Particle,n> p{};
+    std::array<Attempt,n> a{};
+    std::array<int,sites> owner{};
+    std::array<unsigned,sites> locks;locks.fill(~0u);
+    std::array<metal_abi::Move,n> jobs{};
+    std::array<shader::Move,n> moves{};
+    std::array<shader::Particle,n> slots{};
+    std::vector<int> deferred;
+    std::array<unsigned,n+7> order;
+    std::iota(order.begin(),order.end(),0);
+    int proposed=0,compact=0,retries=0,skips=0;
+    for(int trial=0;trial<trials;++trial) {
+        s.selected=exhaustive?2:2+trial%2;s.event=trial+1;
+        s.alpha=exhaustive?.5:trial%3==0?1.:trial%3==1?.625:.0003;
+        if(exhaustive || trial==0) {
+            for(int j=0;j<sites;++j)owner[j]=j<n?j:!exhaustive && j%7==0?-5:-1;
+            for(int i=0;i<n;++i)p[i]={i,exhaustive?2:i%5==0?1:2+i%2,uint64_t(i+1)};
+        }
+        int pattern=trial;
+        for(int i=0;i<n;++i) {
+            Random random(s.seed,s.event,i);
+            int target=exhaustive?pattern%sites:random.index(sites);
+            if(exhaustive)pattern/=sites;
+            const bool active=p[i].species==s.selected;
+            a[i]={p[i].site,target,active,2,p[i].id,random.uniform()};
+            proposed+=active;
+        }
+        if(exhaustive)for(int i=0;i<n;++i)
+            a[i].draw=(pattern&(1<<i)) ? .5 : .5+0x1p-53;
+        View v{};v.m=&m;v.s=&s;v.p=p.data();v.owner=owner.data();v.a=a.data();
+        const auto host=metal_abi::prepare_volume(v,jobs.data(),deferred);
+        compact+=host.count;retries+=int(deferred.size());skips+=host.count==0;
+        shader::Diffusion cfg{host.count,host.vacant};
+        std::memcpy(moves.data(),jobs.data(),sizeof(moves));
+        std::memcpy(slots.data(),p.data(),sizeof(slots));
+        auto gpu_owner=owner;
+        for(int i=0;i<n;++i)if(a[i].pending)apply_attempt(v,i);
+        std::shuffle(order.begin(),order.end(),rng);
+        for(auto i:order)shader::reserve_volume(moves.data(),locks.data(),cfg,i);
+        std::shuffle(order.begin(),order.end(),rng);
+        for(auto i:order)shader::apply_volume(moves.data(),locks.data(),cfg,slots.data(),gpu_owner.data(),i);
+        std::array<Particle,n> result;
+        std::memcpy(result.data(),slots.data(),sizeof(result));
+        v.p=result.data();v.owner=gpu_owner.data();
+        metal_abi::finish_volume(v,deferred);
+        assert(owner==gpu_owner && std::memcmp(result.data(),p.data(),sizeof(p))==0);
+        for(auto lock:locks)assert(lock==~0u);
+    }
+    assert(compact>0 && retries>0 && skips>0);
+    std::printf("PASS volume n=%d trials=%d proposed=%d compact=%d deferred=%d skipped=%d\n",
+                n,trials,proposed,compact,retries,skips);
 }
 
 int main(){
@@ -87,4 +158,6 @@ int main(){
         assert(std::memcmp(initial.data(),p.data(),sizeof(p))==0);
     }
     std::printf("PASS host shader semantics: 4096 permutations, %d ordered retries\n",retries);
+    volume_test<4,6>(rng,true,6*6*6*6*16);
+    volume_test<513,1024>(rng,false,4096);
 }

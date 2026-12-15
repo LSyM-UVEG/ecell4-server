@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 
 VERSION='resident-experimental-v1'
-IMPLEMENTATION='resident-experimental-v1-opt3b-filament1'
+IMPLEMENTATION='resident-experimental-v1-opt10'
 I=C.c_int; D=C.c_double; U=C.c_uint64
 class Species(C.Structure):
     _fields_=[('location',I),('dimension',I),('structure',I),('pad',I),('dt',D),('alpha',D)]
@@ -120,6 +120,58 @@ def _filament_mask(geom, r, shape, threads):
     return xyz, flags
 
 
+def _batch_module(world):
+    # The companion shares the C++ type registry of the maintained wheels.
+    # Leave proxy worlds, old installations and other platforms on the
+    # public per-voxel API. A broken installed module must fail visibly.
+    if sys.platform not in ('win32', 'linux') or os.getenv('ECELL_FILAMENT_INSERTION') == 'scalar':
+        return None
+    import ecell4_base as e
+    if type(world) is not e.spatiocyte.World:
+        return None
+    from importlib.metadata import PackageNotFoundError, version
+    try:
+        if version('ecell4_base') not in ('2.1.2+lsym.7', '2.1.2+lsym.7.threads', '2.1.2+lsym.7.cuda1'):
+            return None
+    except PackageNotFoundError:
+        return None
+    try:
+        import _lsym_filament
+    except ModuleNotFoundError as exc:
+        if exc.name != '_lsym_filament':
+            raise
+        return None
+    return _lsym_filament
+
+
+def _is_membrane(geom, world, voxel, r):
+    if geom.is_inside(voxel.position()) < -2*r:
+        return False
+    return any(geom.distances([tuple(n.position()) for n in world.list_neighbors(voxel)]) > 0)
+
+
+def _insert_filament_batch(module, geom, world, volume, surface, parent, real3, r, xyz, flags):
+    name = volume.serial()
+    if not len(xyz):
+        raise ValueError(f"{name}: voxel size leaves no cytoplasm or membrane")
+    anchor = world.get_voxel_nearby(real3(*xyz[0]))
+    if world.get_species_at(anchor).serial() != parent:
+        raise ValueError(f"{name}: filament overlaps another region or lies outside its parent")
+    # Resolve geometric ties using the same NumPy operations and actual
+    # lattice neighbors. Never store a world-dependent decision in the cache.
+    ties = np.flatnonzero(flags == 3)
+    if len(ties):
+        flags = flags.copy()
+        for i in ties:
+            voxel = world.get_voxel_nearby(real3(*xyz[i]))
+            flags[i] = 2 if _is_membrane(geom, world, voxel, r) else 1
+    try:
+        count = module.insert(anchor, volume, surface, xyz, flags, r)
+    except (ValueError, RuntimeError) as exc:
+        raise type(exc)(f"{name}: {exc}") from exc
+    return len(xyz), count
+
+
 def add_filament(geom, world, volume, surface, parent, real3, r, cache, threads):
     """Publish immutable C++ geometry to the canonical world in serial order."""
     shape = tuple(world.shape())
@@ -140,6 +192,9 @@ def add_filament(geom, world, volume, surface, parent, real3, r, cache, threads)
             cache[key] = plan
 
     xyz, flags = plan
+    module = _batch_module(world)
+    if module is not None:
+        return _insert_filament_batch(module, geom, world, volume, surface, parent, real3, r, xyz, flags)
     name = volume.serial()
     membrane = []
     tol = r*1e-6
@@ -155,12 +210,8 @@ def add_filament(geom, world, volume, surface, parent, real3, r, cache, threads)
             membrane.append((voxel, flag))
     count = 0
     for voxel, flag in membrane:
-        if flag == 3:
-            if geom.is_inside(voxel.position()) < -2*r:
-                continue
-            neighbors = world.list_neighbors(voxel)
-            if not any(geom.distances([tuple(n.position()) for n in neighbors]) > 0):
-                continue
+        if flag == 3 and not _is_membrane(geom, world, voxel, r):
+            continue
         if put(surface, voxel) is None:
             raise RuntimeError(f"{name}: could not construct the membrane")
         count += 1
