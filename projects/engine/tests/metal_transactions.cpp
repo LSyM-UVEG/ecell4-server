@@ -10,6 +10,9 @@
 
 namespace shader {
 using uint=unsigned;
+using ushort=uint16_t;
+inline uint popcount(uint bits){return resident::bit_count(bits);}
+inline uint ctz(uint bits){assert(bits);return popcount((bits&(-bits))-1u);}
 using atomic_uint=unsigned;
 constexpr int memory_order_relaxed=0;
 inline uint atomic_load_explicit(uint* p,int){return *p;}
@@ -175,7 +178,7 @@ int main(){
         m.rr[2]={2,2,2,3,-1,0,0,0.90};
         m.rr[3]={2,2,5,6,-1,0,0,0.95};
         m.rr[4]={2,2,6,6,-1,0,0,0.45};
-        const bool generated=trial>=4096 && trial<6144,recruit=trial>=6144;
+        const bool generated=(trial>=4096 && trial<6144) || trial>=6656,recruit=trial>=6144;
         if(recruit){
             m.sp[2].recruits=1;m.sp[6].dimension=2;
             m.rr[4]={2,2,6,6,6,0,0,1.};
@@ -199,6 +202,17 @@ int main(){
         }
         auto initial=p;auto gpu_owner=owner;
         View v{};v.m=&m;v.s=&s;v.p=p.data();v.owner=owner.data();v.a=a.data();v.neighbors=neighbors.data();
+        std::array<uint16_t,sites> mask{};
+        if(trial>=7168) {
+            // 3D walkers can only recruit at a surface contact. Bound
+            // walkers use the same static bits for their 2D hop.
+            for(int i=0;i<sites;++i)for(int d=0;d<12;++d) {
+                int j=owner[neighbors[12*i+d]];
+                if(j==-6 || (j>=0 && p[j].species==6))mask[i]|=uint16_t(1u<<d);
+            }
+            v.surface=mask.data();
+            if(trial>=7680)s.selected=6;
+        }
         if(generated || recruit)for(int i=0;i<n;++i)initialize_attempt(v,i);
         std::array<metal_abi::Work,n> jobs{};
         auto host=metal_abi::prepare(v,jobs.data(),generated);
@@ -212,7 +226,13 @@ int main(){
         for(int i=0;i<n;++i)if(a[i].pending)apply_attempt(v,i);
         if(recruit)for(int i=0;i<n;++i)if(initial[i].species==2 && p[i].species==6 && p[i].site!=a[i].target)++recruitments;
         std::shuffle(order.begin(),order.end(),rng);
-        for(unsigned i:order)shader::reserve_sites(w.data(),locks.data(),cfg,slots.data(),neighbors.data(),i);
+        for(unsigned i:order)shader::reserve_sites(w.data(),locks.data(),cfg,slots.data(),neighbors.data(),mask.data(),i);
+        if(generated)for(int i=0;i<n;++i)if(a[i].pending) {
+            assert(w[i].src==a[i].source);
+            assert(w[i].dst==(a[i].span==14?-1-a[i].target:a[i].target));
+            const auto draw=metal_abi::limit(a[i].draw);
+            assert(w[i].draw.x==draw.high && w[i].draw.y==draw.low);
+        }
         std::shuffle(order.begin(),order.end(),rng);
         for(unsigned i:order)shader::apply_sites(w.data(),locks.data(),cfg,slots.data(),gpu_owner.data(),i);
         std::memcpy(initial.data(),slots.data(),sizeof(initial));

@@ -22,7 +22,7 @@ class Dispatch final : public MetalExecutor {
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> reserve,apply,volumeReserve=nil,volumeApply=nil;
     id<MTLComputePipelineState> proposeChain=nil,applyChain=nil;
-    id<MTLBuffer> slots,occupancy,locks,work,geometry=nil;
+    id<MTLBuffer> slots,occupancy,locks,work,geometry=nil,masks=nil;
     std::vector<int> deferred;
     uint32_t last=0;
     bool cleanLocks=false;
@@ -64,6 +64,10 @@ public:
             const size_t bytes=size_t(v.m->sites)*12*sizeof(int);
             if(bytes<=device.maxBufferLength)
                 geometry=[device newBufferWithBytes:v.neighbors length:bytes options:MTLResourceStorageModeShared];
+            // Only immutable surface eligibility from the C++ validator.
+            if(geometry && v.surface)
+                masks=[device newBufferWithBytes:v.surface length:size_t(v.m->sites)*sizeof(*v.surface)
+                      options:MTLResourceStorageModeShared];
             if(volume_only(*v.m)) {
                 volumeReserve=compile(library,@"reserve_volume");
                 volumeApply=compile(library,@"apply_volume");
@@ -109,6 +113,7 @@ private:
         [encoder setBuffer:slots offset:0 atIndex:3];
         [encoder setBuffer:occupancy offset:0 atIndex:4];
         [encoder setBuffer:(geometry ? geometry : occupancy) offset:0 atIndex:5];
+        if(pipeline==reserve)[encoder setBuffer:(masks ? masks : occupancy) offset:0 atIndex:6];
         NSUInteger width=std::min<NSUInteger>(256,pipeline.maxTotalThreadsPerThreadgroup);
         [encoder dispatchThreadgroups:MTLSizeMake((cfg.count+width-1)/width,1,1)
                 threadsPerThreadgroup:MTLSizeMake(width,1,1)];
@@ -158,7 +163,9 @@ public:
     }
     bool generates(View v) const override {
         const auto& walker=v.m->sp[v.s->selected];
-        return geometry && !volumeReserve && walker.dimension==3 && !walker.recruits;
+        if(!geometry || volumeReserve)return false;
+        if(walker.dimension!=3)return masks!=nil;
+        return !walker.recruits || !v.surface || masks!=nil;
     }
     void dispatch(View v) override {
         @autoreleasepool {
@@ -191,7 +198,7 @@ public:
             encode(command,reserve,cfg);
             encode(command,apply,cfg);
             complete(command,1);
-            generated+=cfg.generate;
+            generated+=cfg.generate & 1u;
             // Conflicts and possible recruitment contacts keep their original
             // identity, draw and priority. Recheck all live neighbors in order.
             for(int i=0;i<cfg.count;++i)if(jobs[i].src>=0){

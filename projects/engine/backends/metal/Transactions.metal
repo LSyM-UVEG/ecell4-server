@@ -42,18 +42,22 @@ inline uint2 draw53(uint a,uint b) {
     return uint2(high>>6,(high<<26)|(b>>6));
 }
 struct Sample { uint direction; uint2 draw; };
-inline Sample walk_sample(uint2 seed,uint event_id,uint i) {
-    // (-12u)%12 == 4. Include rejection across Philox block boundaries.
+inline Sample walk_index(uint2 seed,uint event_id,uint i,uint n) {
+    // Preserve unbiased rejection, including across Philox block boundaries.
+    uint minimum=(0u-n)%n;
     uint block=0;
     Words w=philox(seed,event_id,i,block);
     for(;;) {
-        if(w.x>=4u)return Sample{w.x%12u,draw53(w.y,w.z)};
-        if(w.y>=4u)return Sample{w.y%12u,draw53(w.z,w.w)};
+        if(w.x>=minimum)return Sample{w.x%n,draw53(w.y,w.z)};
+        if(w.y>=minimum)return Sample{w.y%n,draw53(w.z,w.w)};
         Words next=philox(seed,event_id,i,++block);
-        if(w.z>=4u)return Sample{w.z%12u,draw53(w.w,next.x)};
-        if(w.w>=4u)return Sample{w.w%12u,draw53(next.x,next.y)};
+        if(w.z>=minimum)return Sample{w.z%n,draw53(w.w,next.x)};
+        if(w.w>=minimum)return Sample{w.w%n,draw53(next.x,next.y)};
         w=next;
     }
+}
+inline Sample walk_sample(uint2 seed,uint event_id,uint i) {
+    return walk_index(seed,event_id,i,12u);
 }
 
 // Each dispatch gets a fresh interval of priorities. Larger tickets win,
@@ -139,13 +143,32 @@ kernel void reserve_sites(device Work* work [[buffer(0)]],
                           constant Parameters& cfg [[buffer(2)]],
                           device const Particle* particles [[buffer(3)]],
                           device const int* neighbors [[buffer(5)]],
+                          device const ushort* masks [[buffer(6)]],
                           uint i [[thread_position_in_grid]]) {
     if(i>=uint(cfg.count))return;
     if(cfg.generate) {
         Particle p=particles[i];
         if(p.species!=cfg.selected){work[i].src=-1;return;}
-        Sample sample=walk_sample(cfg.seed,cfg.event_id,i);
-        int target=neighbors[12*p.site+int(sample.direction)];
+        Sample sample;
+        int target=p.site;
+        if(cfg.generate & 2u) {
+            uint bits=masks[p.site];
+            uint n=popcount(bits);
+            if(n) {
+                sample=walk_index(cfg.seed,cfg.event_id,i,n);
+                // Same ascending direction order as prepare_attempt.
+                for(uint k=0;k<sample.direction;++k)bits&=bits-1u;
+                target=neighbors[12*p.site+int(ctz(bits))];
+            } else {
+                Words w=philox(cfg.seed,cfg.event_id,i,0);
+                sample=Sample{0u,draw53(w.x,w.y)};
+            }
+        } else {
+            sample=walk_sample(cfg.seed,cfg.event_id,i);
+            target=neighbors[12*p.site+int(sample.direction)];
+            if((cfg.generate & 4u) && ((cfg.generate & 8u) || (masks[p.site] & (1u<<sample.direction))))
+                target=-1-target;
+        }
         work[i]=Work{p.site,target,sample.draw,p.id};
     }
     if(work[i].src<0)return;

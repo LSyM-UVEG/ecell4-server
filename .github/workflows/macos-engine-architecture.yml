@@ -28,6 +28,12 @@ jobs:
           ref: bf0336a48d34288766cb074ed05dfac59e495a3a
           path: .build/metal-opt10
           persist-credentials: false
+      - name: Fetch the pinned surface recruitment reference
+        uses: actions/checkout@v4
+        with:
+          ref: 76ef2bdda1f35e44a015c350450bfc961d157915
+          path: .build/metal-chains
+          persist-credentials: false
       - uses: conda-incubator/setup-miniconda@v3
         with:
           miniforge-version: latest
@@ -44,7 +50,9 @@ jobs:
           mkdir -p "$TMPDIR"
           export TMP="$TMPDIR" TEMP="$TMPDIR" PYTHONDONTWRITEBYTECODE=1
           python .build/metal-opt10/projects/engine/backends/cuda/resident/build.py --out "$PWD/.build/baseline"
+          python .build/metal-chains/projects/engine/backends/cuda/resident/build.py --out "$PWD/.build/surface-baseline"
           export LSYM_METAL_BASELINE="$PWD/.build/baseline/liblsym_resident.dylib"
+          export LSYM_METAL_SURFACE_BASELINE="$PWD/.build/surface-baseline/liblsym_resident.dylib"
           bash build_macos_exe.sh --backend "$NATIVE_BACKEND"
       - name: Upload executable and build report
         uses: actions/upload-artifact@v4

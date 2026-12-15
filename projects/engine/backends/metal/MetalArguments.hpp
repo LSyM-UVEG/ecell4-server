@@ -79,7 +79,12 @@ inline Parameters prepare(View v, Work* jobs, bool generate=false) {
     Parameters cfg{};
     cfg.selected=v.s->selected;cfg.event=uint32_t(v.s->event);
     cfg.count=v.s->high;cfg.move=limit(v.s->alpha);
-    cfg.seed=seed_words(v.s->seed);cfg.generate=generate;cfg.last=uint32_t(cfg.count);
+    cfg.seed=seed_words(v.s->seed);cfg.last=uint32_t(cfg.count);
+    // Bit 0 generates proposals, 1 selects a surface direction, 2 tests
+    // recruitment, 3 conservatively reserves every target without a mask.
+    const Species& walker=v.m->sp[cfg.selected];
+    if(generate)cfg.generate=1u | (walker.dimension==3 ? 0u : 2u) |
+        (walker.recruits ? (v.surface ? 4u : 12u) : 0u);
     double sum[MAX_SP]={};
     for(int i=0;i<v.m->species;++i)cfg.location[i]=v.m->sp[i].location;
     for(int j=0;j<v.m->rules;++j) {
