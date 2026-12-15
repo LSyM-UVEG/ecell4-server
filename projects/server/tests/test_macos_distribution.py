@@ -18,6 +18,20 @@ spec.loader.exec_module(importer)
 
 
 class DistributionTests(unittest.TestCase):
+    def test_inventory_preserves_native_code_and_pins_the_separate_resident_sources(self):
+        reference = {'lsym/threads/README.md': 'old', 'lsym/cuda/README.md': 'old',
+                     'lsym/cuda/CudaRuntime.cpp': 'pinned', 'ecell4/core/Space.cpp': 'pinned'}
+        expected = importer.native_inventory(reference)
+        self.assertEqual(len(expected), len(reference) + 13)
+        self.assertEqual(expected['lsym/cuda/CudaRuntime.cpp'], 'pinned')
+        self.assertEqual(expected['ecell4/core/Space.cpp'], 'pinned')
+        self.assertEqual(expected['lsym/cuda/resident/ResidentEngine.cpp'],
+                         importer.sha256(ROOT/'projects/engine/backends/cuda/resident/ResidentEngine.cpp'))
+        with self.assertRaisesRegex(ValueError, 'overlap'):
+            importer.native_inventory(expected)
+        with self.assertRaisesRegex(ValueError, 'Missing'):
+            importer.native_inventory({})
+
     def test_variant_publication_rejects_mislabeled_or_corrupted_files(self):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)
@@ -177,6 +191,13 @@ class DistributionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "HCP"):
                 importer.validate(folder, resident)
             log.write_text(log.read_text() + "PASS Metal HCP 10\n")
+            with self.assertRaisesRegex(ValueError, "MinDE"):
+                importer.validate(folder, resident)
+            log.write_text(log.read_text() + "PASS Metal MinDE full digest\n")
+            with self.assertRaisesRegex(ValueError, "MinDE"):
+                importer.validate(folder, resident)
+            log.write_text(log.read_text() + "PASS Metal MinDE recruitment digest\n")
+            self.assertTrue(importer.validate(folder, resident)[2]["validation"]["metal_minde_recruitment"])
             self.assertIn("metal", importer.validate(folder, resident)[2]["spatiocyte_executors"])
             self.assertTrue(importer.validate(folder, resident)[2]["validation"]["metal_volume_restart"])
             self.assertTrue(importer.validate(folder, resident)[2]["validation"]["metal_hcp"])

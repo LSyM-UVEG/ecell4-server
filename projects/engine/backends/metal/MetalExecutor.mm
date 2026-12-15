@@ -22,7 +22,12 @@ class Dispatch final : public MetalExecutor {
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> reserve,apply,volumeReserve=nil,volumeApply=nil;
     id<MTLComputePipelineState> proposeChain=nil,applyChain=nil;
+    id<MTLComputePipelineState> batch=nil;
     id<MTLBuffer> slots,occupancy,locks,work,geometry=nil,masks=nil;
+    id<MTLBuffer> proposals=nil;
+    uint64_t batchSeed=0,batchFirst=0,batchEnd=0;
+    int batchStride=0;
+    static constexpr int maxSlots=32768, maxDraws=262144;
     std::vector<int> deferred;
     uint32_t last=0;
     bool cleanLocks=false;
@@ -62,7 +67,14 @@ public:
             // This table never changes. If one buffer cannot hold it, retain
             // the CPU proposal path and the original shared-buffer semantics.
             const size_t bytes=size_t(v.m->sites)*12*sizeof(int);
-            if(bytes<=device.maxBufferLength)
+            // Both Intel runners regressed with large chains of encoders.
+            // Retain the compact GPU path there, with CPU candidate lists.
+#if defined(__x86_64__)
+            const bool chainDevice=false;
+#else
+            const bool chainDevice=true;
+#endif
+            if((chainDevice || !volume_only(*v.m)) && bytes<=device.maxBufferLength)
                 geometry=[device newBufferWithBytes:v.neighbors length:bytes options:MTLResourceStorageModeShared];
             // Only immutable surface eligibility from the C++ validator.
             if(geometry && v.surface)
@@ -75,6 +87,12 @@ public:
                     proposeChain=compile(library,@"propose_chain");
                     applyChain=compile(library,@"apply_chain");
                 }
+            } else if(!std::getenv("LSYM_METAL_DIRECT")) {
+                // A fixed 4 MiB working set. Retain the direct encoder when
+                // the allocation fails or the live slot range grows too far.
+                proposals=[device newBufferWithLength:size_t(maxDraws)*sizeof(Proposal)
+                           options:MTLResourceStorageModeShared];
+                if(proposals)batch=compile(library,@"propose_batch");
             }
         }
     }
@@ -133,6 +151,36 @@ private:
         ++submissions;
         steps+=count;
     }
+    bool usesBatch(const View& v) const {
+        return batch && v.s->high>0 && v.s->high<=maxSlots;
+    }
+    void batched_walk(View v) {
+        // The entire key is the seed, absolute event and logical slot. The
+        // calendar may skip events, stop at a frame, or increase the high
+        // water mark after a reaction. Never index a stale or short packet.
+        const uint64_t event=v.s->event;
+        if(v.s->seed!=batchSeed || event<batchFirst || event>=batchEnd || v.s->high>batchStride) {
+            const int stride=std::min(maxSlots,(v.s->high+v.s->high/8+255)&~255);
+            const int rows=int(std::min<uint64_t>(std::min(64,maxDraws/stride),(1ULL<<32)-event));
+            const DrawBatch cfg{stride*rows,stride,seed_words(v.s->seed),uint32_t(event),0};
+            auto command=begin();
+            id<MTLComputeCommandEncoder> encoder=[command computeCommandEncoder];
+            checkMetal(encoder!=nil,"Metal proposal encoder unavailable");
+            [encoder setComputePipelineState:batch];
+            [encoder setBuffer:proposals offset:0 atIndex:0];
+            [encoder setBytes:&cfg length:sizeof(cfg) atIndex:1];
+            NSUInteger width=std::min<NSUInteger>(256,batch.maxTotalThreadsPerThreadgroup);
+            [encoder dispatchThreadgroups:MTLSizeMake((cfg.count+width-1)/width,1,1)
+                    threadsPerThreadgroup:MTLSizeMake(width,1,1)];
+            [encoder endEncoding];
+            complete(command,0);
+            batchSeed=v.s->seed;batchFirst=event;batchEnd=event+rows;batchStride=stride;
+        }
+        auto* base=static_cast<const Proposal*>(proposals.contents);
+        ordered+=commit_proposals(v,base+(event-batchFirst)*batchStride);
+        ++generated;
+        ++steps;
+    }
 public:
     bool advance_volume(View v) override {
         // Counts and clocks do not depend on the displacements in this case.
@@ -162,6 +210,7 @@ public:
         return true;
     }
     bool generates(View v) const override {
+        if(usesBatch(v))return true;
         const auto& walker=v.m->sp[v.s->selected];
         if(!geometry || volumeReserve)return false;
         if(walker.dimension!=3)return masks!=nil;
@@ -171,6 +220,7 @@ public:
         @autoreleasepool {
             const int selected=v.s->selected;
             if(!v.s->counts[selected])return;
+            if(usesBatch(v)){batched_walk(v);return;}
             if(volumeReserve && !v.s->counts[v.m->sp[selected].location]) {
                 auto moves=static_cast<Move*>(work.contents);
                 const Diffusion cfg=prepare_volume(v,moves,deferred);

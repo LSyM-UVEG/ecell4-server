@@ -60,6 +60,30 @@ inline Sample walk_sample(uint2 seed,uint event_id,uint i) {
     return walk_index(seed,event_id,i,12u);
 }
 
+struct DrawBatch { int count,stride; uint2 seed; uint first,pad; };
+struct Proposal { uint small,large; uint2 draw; };
+
+// A 4-bit direction rank per neighbor count. For all n <= 12, the rejection
+// threshold (2^32 mod n) is < 12. Mark the rare ambiguous word for an exact
+// replay by the ordered resolver. Skipped events never consume stream state.
+kernel void propose_batch(device Proposal* proposals [[buffer(0)]],
+                          constant DrawBatch& cfg [[buffer(1)]],
+                          uint i [[thread_position_in_grid]]) {
+    if(i>=uint(cfg.count))return;
+    const uint stride=uint(cfg.stride);
+    Words w=philox(cfg.seed,cfg.first+i/stride,i%stride,0);
+    uint lo=0u,hi=0u;
+#ifndef LSYM_CPU_SHADER_TEST
+#pragma unroll
+#endif
+    for(uint n=2;n<=8;++n)lo|=(w.x%n)<<(4u*(n-1u));
+#ifndef LSYM_CPU_SHADER_TEST
+#pragma unroll
+#endif
+    for(uint n=9;n<=12;++n)hi|=(w.x%n)<<(4u*(n-9u));
+    proposals[i]=Proposal{lo,w.x<12u?~0u:hi,draw53(w.y,w.z)};
+}
+
 // Each dispatch gets a fresh interval of priorities. Larger tickets win,
 // so every older dispatch loses and the lowest slot wins within a step.
 struct Path { int src,dst,prior; };

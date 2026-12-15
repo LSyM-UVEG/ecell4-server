@@ -16,6 +16,10 @@ struct VolumeStep {
     int count,selected; uint32_t last,event;
     int vacant,pad; Pair seed,move;
 };
+struct DrawBatch { int count,stride; Pair seed; uint32_t first,pad; };
+struct Proposal { uint32_t small,large; Pair draw; };
+static_assert(sizeof(DrawBatch)==24 && offsetof(DrawBatch,first)==16 && sizeof(Proposal)==16,
+              "Metal proposal batch ABI");
 struct Channel { int partner,product; Pair threshold; };
 struct Parameters {
     int selected; uint32_t event; int count,channels;
@@ -73,6 +77,49 @@ inline Pair seed_words(uint64_t seed) {
 inline VolumeStep volume_step(View v,uint32_t last) {
     return {v.s->high,v.s->selected,last,uint32_t(v.s->event),
             -1-v.m->sp[v.s->selected].location,0,seed_words(v.s->seed),limit(v.s->alpha)};
+}
+
+// Each packet contains an unbiased direction rank for every possible degree
+// (1..12) and the original 53-bit acceptance draw. No future membership,
+// diffusion clock, eligible voxel or reaction outcome is predicted.
+inline void decode_proposal(const View& v,int slot,const Proposal& proposal,Attempt& a) {
+    const auto& walker=v.m->sp[v.s->selected];
+    const int src=v.p[slot].site;
+    uint32_t bits=0;
+    int n=12;
+    if(walker.dimension!=3) {
+        if(!v.surface){prepare_attempt(v,slot,a);return;}
+        bits=v.surface[src];
+        n=bit_count(bits);
+    }
+    // A small first word may require rejection for this degree. Recreate
+    // its local Philox stream, including the zero-neighbor convention.
+    if(!n || proposal.large==UINT32_MAX){prepare_attempt(v,slot,a);return;}
+    int d=int(((n<=8 ? proposal.small : proposal.large)>>(4*((n-1)&7)))&15u);
+    if(walker.dimension!=3) {
+        for(int k=0;k<12;++k)if((bits&(1u<<k)) && !d--){d=k;break;}
+    }
+    const uint64_t draw=(uint64_t(proposal.draw.high)<<32)|proposal.draw.low;
+    const bool shell=walker.dimension==3 && walker.recruits &&
+        (!v.surface || (v.surface[src]&(1u<<d)));
+    a={src,v.neighbors[src*12+d],1,shell?14:2,v.p[slot].id,std::ldexp(double(draw),-53)};
+}
+
+inline int commit_proposals(const View& v,const Proposal* proposals) {
+    // Snapshot particle identities before committing in ascending slot order.
+    // A product created by another slot cannot use the old molecule's draw.
+    const int high=v.s->high,selected=v.s->selected;
+    int used=0;
+    for(int i=0;i<high;++i) {
+        if(v.p[i].species==selected)decode_proposal(v,i,proposals[i],v.a[i]);
+        else v.a[i].pending=0;
+    }
+    for(int i=0;i<high;++i)if(v.a[i].pending) {
+        apply_attempt(v,i);
+        v.a[i].pending=0;
+        ++used;
+    }
+    return used;
 }
 
 inline Parameters prepare(View v, Work* jobs, bool generate=false) {

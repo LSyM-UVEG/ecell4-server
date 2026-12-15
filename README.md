@@ -32,10 +32,14 @@ periodic HCP models. Look for all five markers in the same verification log.
 - `PASS Metal MinDE full`
 - `PASS Metal MinDE recruitment`
 
-A run without a Metal device can test CPU behavior only. The new fast path
-covers reaction-free volume walks. Membrane recruitment uses a hybrid resolver
-with ordered host placement. Exact checkpoint continuation through the Metal
+A run without a Metal device can test CPU behavior only. On arm64, independent clocks allow grouping
+rule-free 3D walks. Intel keeps the compact volume path. For reactive models
+with at most 32,768 slots, Metal prepares up to 64 rows of Philox proposals
+per submission and C++ resolves live contacts in logical order. Set
+`LSYM_METAL_DIRECT=1` for direct per-step dispatch instead. Exact checkpoint continuation through the Metal
 HTTP interface remains unsupported. The CI timing test compares the packaged
-Metal library to the pinned bf0336a baseline on the same runner.
+Metal library to bf0336a for 3D, 76ef2bd for membrane reactions, and the
+direct resolver on the same runner. The benchmark checks the ordered CPU
+state including identities, clocks and occupancy after every timed run.
 The packaged binaries use ad hoc signing by default. This workflow does
 not notarize or publish downloads to a website.
