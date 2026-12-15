@@ -2,8 +2,8 @@
 
 The macOS build uses the maintained native engine and Metal backend under
 `projects/engine` and the HTTP runtime and packaging tools under `projects/server`.
-This snapshot combines the `20261214-cuda-diffusion` shared runtime with the
-subsequent Metal volume diffusion and restart tests. Windows and Linux builds
+This snapshot uses the `20261215-gpu-chains` shared runtime and ordered
+volume diffusion in Metal and CUDA. Windows and Linux builds
 are maintained separately.
 
 ## Build and verification
@@ -24,14 +24,18 @@ both architectures and exercises the packaged binaries again on clean macOS
 
 On a Mac with a Metal device the checks compare the resident CPU and GPU
 results for the HTTP reaction fixture, event scheduling, restart and
-periodic HCP models. Look for all three markers in the same verification log.
+periodic HCP models. Look for all five markers in the same verification log.
 
 - `PASS metal`
 - `PASS Metal volume and restart`
 - `PASS Metal HCP`
+- `PASS Metal MinDE full`
+- `PASS Metal MinDE recruitment`
 
 A run without a Metal device can test CPU behavior only. The new fast path
-covers reaction-free volume walks. Surface recruitment and exact checkpoint
-continuation through the Metal HTTP interface remain unsupported.
+covers reaction-free volume walks. Membrane recruitment uses a hybrid resolver
+with ordered host placement. Exact checkpoint continuation through the Metal
+HTTP interface remains unsupported. The CI timing test compares the packaged
+Metal library to the pinned bf0336a baseline on the same runner.
 The packaged binaries use ad hoc signing by default. This workflow does
 not notarize or publish downloads to a website.

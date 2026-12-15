@@ -202,8 +202,8 @@ class ECell4Parser:
                     or (frame and self.executor not in ("cpu", "threads", "cuda"))):
                 self.native_reason = "continuation"
             # Preserve the native trajectory for existing automatic projects
-            # with explicit sites. CPU/threads/CUDA can opt into resident sites.
-            elif len(self.observers) != 1 or (self.structureSites and self.executor in ("auto", "metal")):
+            # with explicit sites. All explicit resident executors can opt in.
+            elif len(self.observers) != 1 or (self.structureSites and self.executor == "auto"):
                 self.native_reason = "model"
             if self.native_reason and self.executor not in ("auto", "native"):
                 raise ValueError("This model, observer or continuation requires native Spatiocyte")

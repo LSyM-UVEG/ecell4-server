@@ -22,6 +22,12 @@ jobs:
         shell: bash -el {0}
     steps:
       - uses: actions/checkout@v4
+      - name: Fetch the pinned Metal timing reference
+        uses: actions/checkout@v4
+        with:
+          ref: bf0336a48d34288766cb074ed05dfac59e495a3a
+          path: .build/metal-opt10
+          persist-credentials: false
       - uses: conda-incubator/setup-miniconda@v3
         with:
           miniforge-version: latest
@@ -34,6 +40,11 @@ jobs:
           NATIVE_BACKEND: ${{ inputs.backend }}
         run: |
           test "$(python -c 'import platform; print(platform.machine())')" = "$EXPECTED_ARCH"
+          export TMPDIR="$PWD/.build/tmp"
+          mkdir -p "$TMPDIR"
+          export TMP="$TMPDIR" TEMP="$TMPDIR" PYTHONDONTWRITEBYTECODE=1
+          python .build/metal-opt10/projects/engine/backends/cuda/resident/build.py --out "$PWD/.build/baseline"
+          export LSYM_METAL_BASELINE="$PWD/.build/baseline/liblsym_resident.dylib"
           bash build_macos_exe.sh --backend "$NATIVE_BACKEND"
       - name: Upload executable and build report
         uses: actions/upload-artifact@v4

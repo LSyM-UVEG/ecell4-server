@@ -6,16 +6,104 @@ using namespace metal;
 // These layouts are checked by MetalExecutor.mm. A uniform draw is a 53-bit
 // integer, stored as two 32-bit halves, high half first. No float rounding.
 struct Particle { int site, species; uint2 id; };
-struct Work { int src, dst; uint2 draw; };
+struct Work { int src, dst; uint2 draw, id; };
 struct Move { int src, dst, slot; };
 struct Diffusion { int count, vacant; };
+struct VolumeStep {
+    int count, selected; uint last, event_id;
+    int vacant, pad; uint2 seed, move;
+};
 struct Channel { int partner, product; uint2 threshold; };
 struct Parameters {
     int selected; uint event_id; int count; int channels;
-    uint2 move; int location[32]; Channel rules[64];
+    uint2 move, seed; uint last, generate;
+    int location[32]; Channel rules[64];
 };
 inline bool accepts(uint2 draw, uint2 limit) {
     return draw.x<limit.x || (draw.x==limit.x && draw.y<=limit.y);
+}
+
+// Philox4x32-10. The scheduler checks the 32-bit event limit before launch.
+// The seed is (high, low). Never map randomness to a hardware lane.
+struct Words { uint x,y,z,w; };
+inline Words philox(uint2 seed,uint event_id,uint slot,uint block) {
+    uint a=event_id,b=0,c=slot,d=block;
+    uint k0=seed.y,k1=seed.x;
+    for(int r=0;r<10;++r) {
+        uint x=mulhi(0xCD9E8D57u,c)^b^k0;
+        uint z=mulhi(0xD2511F53u,a)^d^k1;
+        b=0xCD9E8D57u*c;d=0xD2511F53u*a;
+        a=x;c=z;k0+=0x9E3779B9u;k1+=0xBB67AE85u;
+    }
+    return Words{a,b,c,d};
+}
+inline uint2 draw53(uint a,uint b) {
+    uint high=a>>5;
+    return uint2(high>>6,(high<<26)|(b>>6));
+}
+struct Sample { uint direction; uint2 draw; };
+inline Sample walk_sample(uint2 seed,uint event_id,uint i) {
+    // (-12u)%12 == 4. Include rejection across Philox block boundaries.
+    uint block=0;
+    Words w=philox(seed,event_id,i,block);
+    for(;;) {
+        if(w.x>=4u)return Sample{w.x%12u,draw53(w.y,w.z)};
+        if(w.y>=4u)return Sample{w.y%12u,draw53(w.z,w.w)};
+        Words next=philox(seed,event_id,i,++block);
+        if(w.z>=4u)return Sample{w.z%12u,draw53(w.w,next.x)};
+        if(w.w>=4u)return Sample{w.w%12u,draw53(next.x,next.y)};
+        w=next;
+    }
+}
+
+// Each dispatch gets a fresh interval of priorities. Larger tickets win,
+// so every older dispatch loses and the lowest slot wins within a step.
+struct Path { int src,dst,prior; };
+kernel void propose_chain(device Path* paths [[buffer(0)]],
+                          device atomic_uint* locks [[buffer(1)]],
+                          constant VolumeStep& cfg [[buffer(2)]],
+                          device const Particle* particles [[buffer(3)]],
+                          device const int* owner [[buffer(4)]],
+                          device const int* neighbors [[buffer(5)]],
+                          uint i [[thread_position_in_grid]]) {
+    if(i>=uint(cfg.count))return;
+    if(particles[i].species!=cfg.selected) {paths[i].prior=-2;return;}
+    int src=particles[i].site;
+    Sample sample=walk_sample(cfg.seed,cfg.event_id,i);
+    int dst=neighbors[12*src+int(sample.direction)];
+    int j=owner[dst];
+    if(dst==src || !accepts(sample.draw,cfg.move) ||
+       !(j==cfg.vacant || (j>=0 && j<int(i) && particles[j].species==cfg.selected))) {
+        paths[i].prior=-2;
+        return;
+    }
+    paths[i]=Path{src,dst,j<0?-1:j};
+    atomic_fetch_max_explicit(locks+dst,cfg.last-i,memory_order_relaxed);
+}
+
+// Dependencies strictly descend. The first accepted arrival after the old
+// occupant wins iff that occupant vacates the site. No concurrent reads of
+// particles or occupancy are needed to follow a chain. A predecessor only
+// clears its source when there is no successor that will write it.
+kernel void apply_chain(device const Path* paths [[buffer(0)]],
+                        device atomic_uint* locks [[buffer(1)]],
+                        constant VolumeStep& cfg [[buffer(2)]],
+                        device Particle* particles [[buffer(3)]],
+                        device int* owner [[buffer(4)]],
+                        uint i [[thread_position_in_grid]]) {
+    if(i>=uint(cfg.count))return;
+    int j=int(i);
+    while(j>=0) {
+        int next=paths[j].prior;
+        if(next==-2 || atomic_load_explicit(locks+paths[j].dst,memory_order_relaxed)!=cfg.last-uint(j))
+            return;
+        j=next;
+    }
+    Path p=paths[i];
+    if(atomic_load_explicit(locks+p.src,memory_order_relaxed)<=cfg.last-uint(cfg.count))
+        owner[p.src]=cfg.vacant;
+    owner[p.dst]=int(i);
+    particles[i].site=p.dst;
 }
 
 // Sources are unique and disjoint from the initially vacant destinations.
@@ -46,13 +134,30 @@ kernel void apply_volume(device const Move* moves [[buffer(0)]],
     atomic_store_explicit(locks+job.dst,~0u,memory_order_relaxed);
 }
 
-kernel void reserve_sites(device const Work* work [[buffer(0)]],
+kernel void reserve_sites(device Work* work [[buffer(0)]],
                           device atomic_uint* locks [[buffer(1)]],
                           constant Parameters& cfg [[buffer(2)]],
+                          device const Particle* particles [[buffer(3)]],
+                          device const int* neighbors [[buffer(5)]],
                           uint i [[thread_position_in_grid]]) {
-    if (i>=uint(cfg.count) || work[i].src<0) return;
-    atomic_fetch_min_explicit(locks+work[i].src,i,memory_order_relaxed);
-    atomic_fetch_min_explicit(locks+work[i].dst,i,memory_order_relaxed);
+    if(i>=uint(cfg.count))return;
+    if(cfg.generate) {
+        Particle p=particles[i];
+        if(p.species!=cfg.selected){work[i].src=-1;return;}
+        Sample sample=walk_sample(cfg.seed,cfg.event_id,i);
+        int target=neighbors[12*p.site+int(sample.direction)];
+        work[i]=Work{p.site,target,sample.draw,p.id};
+    }
+    if(work[i].src<0)return;
+    uint key=cfg.last-i;
+    int dst=work[i].dst;
+    atomic_fetch_max_explicit(locks+work[i].src,key,memory_order_relaxed);
+    if(dst<0){
+        dst=-1-dst;
+        for(int d=0;d<12;++d)
+            atomic_fetch_max_explicit(locks+neighbors[12*dst+d],key,memory_order_relaxed);
+    }
+    atomic_fetch_max_explicit(locks+dst,key,memory_order_relaxed);
 }
 
 // A separate compute encoder establishes the reservation/apply boundary.
@@ -66,8 +171,9 @@ kernel void apply_sites(device Work* work [[buffer(0)]],
                         uint i [[thread_position_in_grid]]) {
     if (i>=uint(cfg.count)) return;
     Work job=work[i];
-    if (job.src<0 || atomic_load_explicit(locks+job.src,memory_order_relaxed)!=i ||
-        atomic_load_explicit(locks+job.dst,memory_order_relaxed)!=i) return;
+    if (job.src<0 || job.dst<0 ||
+        atomic_load_explicit(locks+job.src,memory_order_relaxed)!=cfg.last-i ||
+        atomic_load_explicit(locks+job.dst,memory_order_relaxed)!=cfg.last-i) return;
     work[i].src=-1;
     if (job.src==job.dst) return;
     int a=cfg.selected, j=owner[job.dst];

@@ -1,5 +1,6 @@
 """Cross-check resident schedulers through the packaged HTTP worker."""
 import ctypes
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -76,6 +77,25 @@ def verify(url):
     return executors
 
 
+def verify_metal_recruitment(url):
+    # Eight coupled rules, then an isolated two-product collision in a
+    # deliberately crowded membrane. Compare every frame and every count.
+    from verify_resident_minde_http import initialize, run
+    model = json.loads((Path(__file__).parent / "fixtures/minde_surface.json").read_bytes())
+    for mode in ("full", "recruitment"):
+        if mode == "recruitment":
+            model["reactions"] = [model["reactions"][1]]
+            model["reactions"][0]["k"] = 0.8
+            initialize(model, {"MinD": 600, "MinDatp": 2200})
+        ref, counts = run(url, model, "cpu")
+        metal, _ = run(url, model, "metal", ref["sites"]["total"])
+        assert metal["run"]["metal_steps"] > 0
+        assert ref["trajectory_sha256"] == metal["trajectory_sha256"]
+        if mode == "recruitment":
+            assert counts[-1]["MinD"] > counts[0]["MinD"]
+        print("PASS Metal MinDE", mode, metal["trajectory_sha256"], flush=True)
+
+
 def verify_metal_calendar(binary, folder):
     # Exercise the actual embedded dylib, without allowing an environment
     # override to substitute a development build or skip the GPU checks.
@@ -94,5 +114,7 @@ if __name__ == "__main__":
         binary = Path(sys.argv[1]).resolve()
         with running_engine(binary, ["--port", "0"], Path(temp), "resident") as engine:
             executors = verify(engine)
+            if "metal" in executors:
+                verify_metal_recruitment(engine)
         if "metal" in executors:
             verify_metal_calendar(binary, Path(temp))

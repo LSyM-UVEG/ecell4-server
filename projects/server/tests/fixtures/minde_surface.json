@@ -1,0 +1,256 @@
+{
+  "units": {
+    "length": "um",
+    "time": "s",
+    "substance": "molecule"
+  },
+  "species": [
+    {
+      "id": "MinDatp",
+      "name": "MinDatp",
+      "radius": 0.01,
+      "D": 16,
+      "location": "cytoplasm",
+      "dimension": 3
+    },
+    {
+      "id": "MinDadp",
+      "name": "MinDadp",
+      "radius": 0.01,
+      "D": 16,
+      "location": "cytoplasm",
+      "dimension": 3
+    },
+    {
+      "id": "MinEE_C",
+      "name": "MinEE_C",
+      "radius": 0.01,
+      "D": 10,
+      "location": "cytoplasm",
+      "dimension": 3
+    },
+    {
+      "id": "MinD",
+      "name": "MinD",
+      "radius": 0.01,
+      "D": 0.02,
+      "location": "cytoplasm",
+      "dimension": 2
+    },
+    {
+      "id": "MinEE_M",
+      "name": "MinEE_M",
+      "radius": 0.01,
+      "D": 0.02,
+      "location": "cytoplasm",
+      "dimension": 2
+    },
+    {
+      "id": "MinDEE",
+      "name": "MinDEE",
+      "radius": 0.01,
+      "D": 0.02,
+      "location": "cytoplasm",
+      "dimension": 2
+    },
+    {
+      "id": "MinDEED",
+      "name": "MinDEED",
+      "radius": 0.01,
+      "D": 0.02,
+      "location": "cytoplasm",
+      "dimension": 2
+    }
+  ],
+  "reactions": [
+    {
+      "id": "R1",
+      "reactants": [
+        "cytoplasm_surface",
+        "MinDatp"
+      ],
+      "products": [
+        "MinD"
+      ],
+      "k": 0.022,
+      "reversible": false,
+      "kr": null
+    },
+    {
+      "id": "R2",
+      "reactants": [
+        "MinD",
+        "MinDatp"
+      ],
+      "products": [
+        "MinD",
+        "MinD"
+      ],
+      "k": 0.03,
+      "reversible": false,
+      "kr": null
+    },
+    {
+      "id": "R3",
+      "reactants": [
+        "MinD",
+        "MinEE_C"
+      ],
+      "products": [
+        "MinDEE"
+      ],
+      "k": 0.5,
+      "reversible": false,
+      "kr": null
+    },
+    {
+      "id": "R4",
+      "reactants": [
+        "MinDEE"
+      ],
+      "products": [
+        "MinEE_M",
+        "MinDadp"
+      ],
+      "k": 1,
+      "reversible": false,
+      "kr": null
+    },
+    {
+      "id": "R5",
+      "reactants": [
+        "MinDadp"
+      ],
+      "products": [
+        "MinDatp"
+      ],
+      "k": 5,
+      "reversible": false,
+      "kr": null
+    },
+    {
+      "id": "R6",
+      "reactants": [
+        "MinDEE",
+        "MinD"
+      ],
+      "products": [
+        "MinDEED"
+      ],
+      "k": 0.005,
+      "reversible": false,
+      "kr": null
+    },
+    {
+      "id": "R7",
+      "reactants": [
+        "MinDEED"
+      ],
+      "products": [
+        "MinDEE",
+        "MinDadp"
+      ],
+      "k": 1,
+      "reversible": false,
+      "kr": null
+    },
+    {
+      "id": "R8",
+      "reactants": [
+        "MinEE_M"
+      ],
+      "products": [
+        "MinEE_C"
+      ],
+      "k": 0.83,
+      "reversible": false,
+      "kr": null
+    }
+  ],
+  "initial_conditions": [
+    {
+      "species_id": "MinDadp",
+      "amount": 1300,
+      "location": "cytoplasm"
+    },
+    {
+      "species_id": "MinDEE",
+      "amount": 700,
+      "location": "cytoplasm"
+    }
+  ],
+  "structure_sites": [
+    {
+      "id": "cytoplasm_surface",
+      "name": "cytoplasm_surface",
+      "location": "cytoplasm",
+      "dimension": 2
+    }
+  ],
+  "structures": [
+    {
+      "id": "cytoplasm",
+      "name": "cytoplasm",
+      "dimension": 3,
+      "region_mode": "independent",
+      "parent_name": null,
+      "shape": {
+        "type": "FilamentPath",
+        "params": {
+          "radius": 0.51,
+          "thickness": 1.02,
+          "segments": [
+            {
+              "length": 0.7028024488034024,
+              "curvature": 0
+            },
+            {
+              "length": 1.0471975511965976,
+              "curvature": 1.5
+            },
+            {
+              "length": 1.0471975511965976,
+              "curvature": -1.5
+            },
+            {
+              "length": 0.7028024488034024,
+              "curvature": 0
+            }
+          ],
+          "center": [
+            2.4,
+            1.5,
+            0.6
+          ]
+        }
+      }
+    }
+  ],
+  "simulation": {
+    "solver": "spatiocyte",
+    "voxel_radius": 0.025,
+    "center_on_lattice": true,
+    "edge_lengths": [
+      4.8,
+      3,
+      1.2
+    ],
+    "spatiocyte_executor": "cpu",
+    "duration": 0.01,
+    "volume": 1,
+    "repeat_count": 1,
+    "snapshot_interval": 0.005,
+    "save_random_state": false,
+    "checkpoints_enabled": false,
+    "checkpoint_interval": 60,
+    "checkpoint_clock": "wall",
+    "random_seed": 42
+  },
+  "initial_state": null,
+  "observers": [
+    {
+      "type": "FixedIntervalNumberObserver",
+      "interval": 0.0025
+    }
+  ]
+}

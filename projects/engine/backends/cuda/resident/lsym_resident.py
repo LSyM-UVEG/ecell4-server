@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 
 VERSION='resident-experimental-v1'
-IMPLEMENTATION='resident-experimental-v1-opt10'
+IMPLEMENTATION='resident-experimental-v1-opt11'
 I=C.c_int; D=C.c_double; U=C.c_uint64
 class Species(C.Structure):
     _fields_=[('location',I),('dimension',I),('structure',I),('pad',I),('dt',D),('alpha',D)]
@@ -45,6 +45,8 @@ def library(optional=False):
         lib.resident_samples.argtypes=[P,P,I,P]
     lib.resident_last_blocks.argtypes=[P]
     lib.resident_metal_steps.argtypes=[P];lib.resident_metal_steps.restype=U
+    if hasattr(lib,'resident_metal_metrics'):
+        lib.resident_metal_metrics.argtypes=[P,C.POINTER(U),I]
     lib.resident_geometry.argtypes=[I,I,I,I,I,I,P,P]
     if hasattr(lib,'resident_filament'):
         lib.resident_filament.argtypes=[P,I,D,P,I,I,P]
@@ -393,6 +395,13 @@ class Simulator:
     def metal_steps(self):
         self._ensure_open()
         return library().resident_metal_steps(self.handle)
+    def metal_metrics(self):
+        self._ensure_open()
+        if self.backend!='metal' or not hasattr(library(),'resident_metal_metrics'):
+            raise RuntimeError('Metal metrics require the current Metal library')
+        counters=(U*5)()
+        check(library().resident_metal_metrics(self.handle,counters,len(counters)))
+        return dict(zip(('submissions','generated','ordered','wait_ns','gpu_ns'),counters))
     def _ensure_open(self):
         if not self.handle:raise RuntimeError('Resident simulator is closed')
     def state(self):

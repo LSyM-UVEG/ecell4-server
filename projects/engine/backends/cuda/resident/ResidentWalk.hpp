@@ -236,6 +236,56 @@ __device__ __forceinline__ void local_walk(View v,int rank,int size,unsigned& ro
     }while(live);
 }
 
+// In a rule-free volume walk, an initially empty site has one winner.
+// For an occupied site j, only attempts after j can ever enter, and only
+// if j itself moved. Follow those dependencies in strictly decreasing slot
+// order. All lookups during commit use the immutable proposals, never the
+// partially updated lattice. A successful predecessor with a successor
+// leaves its source to that successor (one writer for each owner cell).
+template<class Group>
+__device__ __forceinline__ void volume_chains(View v,Group group,int rank,int width,
+                                              unsigned round,int kind) {
+    const int selected=v.s->selected,high=v.s->high;
+    const int vacant=-1-v.m->sp[selected].location;
+    const Ticket epoch=Ticket(round)<<32;
+    for(int i=rank;i<high;i+=width){
+        const int species=high<=width ? kind : v.p[i].species;
+        if(species!=selected)continue;
+        Attempt a;
+        prepare_attempt<true>(v,i,a);
+        const int j=v.owner[a.target];
+        const bool possible=a.source!=a.target && a.draw<=v.s->alpha &&
+            (j==vacant || (j>=0 && j<i && v.p[j].species==selected));
+        if(possible)atomicMax(v.locks+a.target,priority(round,i));
+        // -2 is a blocked proposal, -1 is the end of a dependency chain.
+        Attempt& out=v.a[i];
+        out.source=a.source;
+        out.target=a.target;
+        out.pending=possible ? (j<0 ? -1 : j) : -2;
+    }
+    group.sync();
+    for(int i=rank;i<high;i+=width){
+        const int species=high<=width ? kind : v.p[i].species;
+        if(species!=selected)continue;
+        const Attempt& a=v.a[i];
+        int j=a.pending;
+        if(j==-2 || v.locks[a.target]!=priority(round,i))continue;
+        while(j>=0){
+            const Attempt& previous=v.a[j];
+            if(v.locks[previous.target]!=priority(round,j)){j=-2;break;}
+            j=previous.pending;
+        }
+        if(j!=-1)continue;
+        if(v.locks[a.source]<epoch)v.owner[a.source]=vacant;
+        v.owner[a.target]=i;
+        v.p[i].site=a.target;
+    }
+    // The following grid barrier (after select_event) publishes all moves.
+    // Protect the per-block clock and the shared model until the last read.
+    __syncthreads();
+    if(!rank)++v.s->rounds;
+}
+
 template<bool localSteps=false,bool grid=false,bool diffusion=false,class Group>
 __device__ __forceinline__ void walk(View v,Group group,int rank,int width) {
     static_assert(!diffusion || (grid && !localSteps),"Pure diffusion uses the cooperative calendar");
@@ -250,7 +300,7 @@ __device__ __forceinline__ void walk(View v,Group group,int rank,int width) {
     if(!diffusion)for(int i=rank;i<groups*(v.m->species+1);i+=width)
         totals(v,i/groups)[i%groups]=0;
     group.sync();
-    if(!diffusion || v.s->high>width)for(int i=rank;i<words_for(v.s->high)*32;i+=width){
+    if(!diffusion)for(int i=rank;i<words_for(v.s->high)*32;i+=width){
         int sp=i<v.s->high?v.p[i].species:-2;
         if(sp==-1)sp=v.m->species;
         for(int s=0;s<=v.m->species;++s){
@@ -359,6 +409,10 @@ __device__ __forceinline__ void walk(View v,Group group,int rank,int width) {
             }
         }
         next_round(v,group,rank,width,round);
+        if(diffusion){
+            volume_chains(v,group,rank,width,round,kind);
+            continue;
+        }
         // Queue 1 receives the first retries. Clear it only after the
         // calendar barrier, when all lanes have read the preceding size.
         if(!rank)sizes[1]=0;

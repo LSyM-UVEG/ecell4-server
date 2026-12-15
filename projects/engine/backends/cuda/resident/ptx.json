@@ -1,10 +1,10 @@
 {
   "sources": {
     "ResidentCore.hpp": "dc76ccea2f51d9919b3ad7efdae58cb04495e9692166fec9ece52833a571f2fa",
-    "ResidentWalk.hpp": "f17b6c72943574232a2fab2132f4be1431338f420d9204c66fc183b065d9c658",
+    "ResidentWalk.hpp": "b7001b78c1b86ebfcc333c6c86334335c4b3dd660a32a48becb2f3f14ffb0a1a",
     "resident.cu": "688dfc3cf3e0bec6baa1995ae0ac94e04ab095675ac86837d76148015fd89f15",
     "resident_grid.cu": "3f471bb7daa19804522b733d622cf01f2d64e825153b04c1a94c93977b6bd187"
   },
-  "ptx_sha256": "fa605be4731287cf9ab26f6d9e3f3be20a1338bf22a22452abdf66cf5c8a003d",
+  "ptx_sha256": "b5e3b68dddd83a502d0db5f284cb3e8244df8c83521bda2f6d71f9ef99ad3a11",
   "compiler": "nvcc: NVIDIA (R) Cuda compiler driver\nCopyright (c) 2005-2025 NVIDIA Corporation\nBuilt on Wed_Jan_15_19:38:46_Pacific_Standard_Time_2025\nCuda compilation tools, release 12.8, V12.8.61\nBuild cuda_12.8.r12.8/compiler.35404655_0\n"
 }

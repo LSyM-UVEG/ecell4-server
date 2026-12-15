@@ -94,6 +94,8 @@ def build(args):
                                   "--output", folder / "banner.json"])
     for check in CHECKS:
         run(check, [python, "-u", f"projects/server/tests/{check}.py", binary])
+    if env.get("LSYM_METAL_BASELINE") and "PASS metal " in (folder / "verify_resident_http.log").read_text(errors="replace"):
+        run("metal-paired", [binary, ROOT / "projects/engine/tests/metal_benchmark_sim.py"])
     run("runtime", [python, "projects/server/tests/verify_packaged_runtime.py", binary,
                     "--output", folder / "runtime.json"])
     runtime = json.loads((folder / "runtime.json").read_text())

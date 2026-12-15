@@ -8,16 +8,23 @@
 namespace resident {
 namespace metal_abi {
 struct alignas(8) Pair { uint32_t high,low; };
-struct Work { int src,dst; Pair draw; };
+struct alignas(8) SlotId { uint32_t low,high; };
+struct Work { int src,dst; Pair draw; SlotId id; };
 struct Move { int src,dst,slot; };
 struct Diffusion { int count,vacant; };
+struct VolumeStep {
+    int count,selected; uint32_t last,event;
+    int vacant,pad; Pair seed,move;
+};
 struct Channel { int partner,product; Pair threshold; };
 struct Parameters {
     int selected; uint32_t event; int count,channels;
-    Pair move; int location[MAX_SP]; Channel rules[MAX_RR];
+    Pair move,seed; uint32_t last,generate;
+    int location[MAX_SP]; Channel rules[MAX_RR];
 };
 static_assert(sizeof(Particle)==16 && offsetof(Particle,id)==8,"Metal particle ABI");
-static_assert(sizeof(Work)==16 && sizeof(Channel)==16 && sizeof(Parameters)==1176,"Metal dispatch ABI");
+static_assert(sizeof(Work)==24 && sizeof(Channel)==16 && sizeof(Parameters)==1192,"Metal dispatch ABI");
+static_assert(sizeof(VolumeStep)==40 && offsetof(VolumeStep,seed)==24,"Metal batch ABI");
 static_assert(sizeof(Move)==12 && sizeof(Diffusion)==8,"Metal diffusion ABI");
 
 // Only a model with no rules and exclusively volume walkers can assume that
@@ -59,10 +66,20 @@ inline Pair limit(double p) {
     return {uint32_t(x>>32),uint32_t(x)};
 }
 
-inline Parameters prepare(View v, Work* jobs) {
+inline Pair seed_words(uint64_t seed) {
+    return {uint32_t(seed>>32),uint32_t(seed)};
+}
+
+inline VolumeStep volume_step(View v,uint32_t last) {
+    return {v.s->high,v.s->selected,last,uint32_t(v.s->event),
+            -1-v.m->sp[v.s->selected].location,0,seed_words(v.s->seed),limit(v.s->alpha)};
+}
+
+inline Parameters prepare(View v, Work* jobs, bool generate=false) {
     Parameters cfg{};
     cfg.selected=v.s->selected;cfg.event=uint32_t(v.s->event);
     cfg.count=v.s->high;cfg.move=limit(v.s->alpha);
+    cfg.seed=seed_words(v.s->seed);cfg.generate=generate;cfg.last=uint32_t(cfg.count);
     double sum[MAX_SP]={};
     for(int i=0;i<v.m->species;++i)cfg.location[i]=v.m->sp[i].location;
     for(int j=0;j<v.m->rules;++j) {
@@ -72,11 +89,22 @@ inline Parameters prepare(View v, Work* jobs) {
         sum[partner]+=r.probability*v.s->alpha;
         cfg.rules[cfg.channels++]={partner,r.p,limit(sum[partner])};
     }
-    for(int i=0;i<cfg.count;++i) {
+    if(!generate)for(int i=0;i<cfg.count;++i) {
         const Attempt& a=v.a[i];
-        jobs[i]=a.pending ? Work{a.source,a.target,limit(a.draw)} : Work{-1,-1,{}};
+        // A two-product contact reads the target's 12 neighbors. Mark it
+        // for ordered host placement, reserving its entire footprint first.
+        jobs[i]=a.pending ? Work{a.source,a.span==14 ? -1-a.target : a.target,
+                                limit(a.draw),{uint32_t(a.id),uint32_t(a.id>>32)}} : Work{-1,-1,{},{}};
     }
     return cfg;
+}
+
+inline void ordered_retry(View v,int slot,const Work& job) {
+    const uint64_t draw=(uint64_t(job.draw.high)<<32)|job.draw.low;
+    const uint64_t id=(uint64_t(job.id.high)<<32)|job.id.low;
+    const Attempt a{job.src,job.dst<0?-1-job.dst:job.dst,1,job.dst<0?14:2,id,
+                    std::ldexp(double(draw),-53)};
+    apply_attempt(v,slot,a);
 }
 }
 }

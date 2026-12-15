@@ -128,7 +128,6 @@ struct Engine {
         for(int r=0;r<m.rules;++r){
             const Rule& q=m.rr[r];
             if(q.order==2 && q.q>=0){
-                if(backend==2)throw std::invalid_argument("Surface recruitment is unavailable on Metal");
                 model.sp[q.a==q.p?q.b:q.a].recruits=1;
                 has_surface=true;
             }
@@ -193,11 +192,12 @@ struct Engine {
         return *hosts;
     }
     void run_cpu(){View v=view();
+        if(metal && metal->advance_volume(v))return;
         while(true){select_event(v);if(state.done)break;if(state.selected<0)continue;
             // Dynamic surface eligibility needs a live 13-site read set.
             // Use the shared CPU scheduler for that case and Metal otherwise.
             if(metal && (model.sp[state.selected].dimension==3 || v.surface)){
-                parallel([&](int i){initialize_attempt(v,i);});
+                if(!metal->generates(v))parallel([&](int i){initialize_attempt(v,i);});
                 metal->dispatch(v);
                 ++state.rounds;recount(v);register_species(v);continue;
             }
@@ -245,6 +245,14 @@ API int resident_abi(int what){int sizes[]={sizeof(Model),sizeof(State),sizeof(P
 API uint32_t resident_random_zero(int i){Random r(0,0,0);uint32_t x=0;for(int j=0;j<=i;++j)x=r.next();return x;}
 API void* resident_create(const Model* m,const int* owner,const int* neighbors,const Particle* p,int count,uint64_t seed,int backend,int threads){try{validate(*m,owner,neighbors,p,count);return new Engine(*m,owner,neighbors,p,count,seed,backend,threads);}catch(const std::exception& e){error=e.what();return nullptr;}}
 API uint64_t resident_metal_steps(void* handle){auto& e=*static_cast<Engine*>(handle);return e.metal?e.metal->steps:0;}
+API int resident_metal_metrics(void* handle,uint64_t* out,int capacity){
+    if(!handle || !out || capacity<5)return -1;
+    auto& m=static_cast<Engine*>(handle)->metal;
+    if(!m)return -1;
+    out[0]=m->submissions;out[1]=m->generated;out[2]=m->ordered;
+    out[3]=m->wait_ns;out[4]=m->gpu_ns;
+    return 0;
+}
 API void resident_destroy(void* engine){delete static_cast<Engine*>(engine);}
 API int resident_last_blocks(void* handle){return static_cast<Engine*>(handle)->last_blocks;}
 API int resident_run_blocks(void** handles,int count,double until,int lanes,int host_threads,int blocks){try{
@@ -283,7 +291,10 @@ API int resident_run_blocks(void** handles,int count,double until,int lanes,int 
             bool diffusion=first.model.rules==0;
             for(int s=0;diffusion && s<first.model.species;++s){
                 const auto& sp=first.model.sp[s];
-                if(std::isfinite(sp.dt) && sp.dimension!=3)diffusion=false;
+                // A live support can itself participate in a move. Only
+                // implicit (negative owner) vacancies admit independent chains.
+                if(std::isfinite(sp.dt) && (sp.dimension!=3 || first.state.counts[sp.location]))
+                    diffusion=false;
             }
             int limit=c.d.grid_limit(lanes,blocks,grid_kernel,diffusion);
             if(automatic && blocks>limit && blocks>c.d.multiprocessors){

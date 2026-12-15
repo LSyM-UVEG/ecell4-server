@@ -14,6 +14,8 @@ using atomic_uint=unsigned;
 constexpr int memory_order_relaxed=0;
 inline uint atomic_load_explicit(uint* p,int){return *p;}
 inline void atomic_fetch_min_explicit(uint* p,uint i,int){*p=std::min(*p,i);}
+inline void atomic_fetch_max_explicit(uint* p,uint i,int){*p=std::max(*p,i);}
+inline uint mulhi(uint a,uint b){return uint((uint64_t(a)*b)>>32);}
 inline void atomic_store_explicit(uint* p,uint i,int){*p=i;}
 struct alignas(8) uint2 {
     uint x,y;
@@ -100,6 +102,58 @@ void volume_test(std::mt19937& rng, bool exhaustive, int trials) {
                 n,trials,proposed,compact,retries,skips);
 }
 
+// Run both encoders on the same buffers for many successive events in
+// different lane orders. Exercise raw 64-bit seeds and partial walks.
+void chain_test(std::mt19937& rng) {
+    using namespace resident;
+    static_assert(sizeof(shader::VolumeStep)==sizeof(metal_abi::VolumeStep),"batch ABI");
+    const int n=513,sites=1024;
+    Model m{};m.species=5;m.sites=m.capacity=sites;
+    for(auto& sp:m.sp){sp.dimension=3;sp.dt=INFINITY;}
+    State s{};s.high=n;
+    std::array<Particle,n> p{};
+    std::array<Attempt,n> a{};
+    std::array<int,sites> owner{};
+    std::array<int,sites*12> neighbors;
+    std::array<shader::Particle,n> gpu{};
+    std::array<shader::Path,n> paths{};
+    std::array<unsigned,sites> locks{};
+    std::array<unsigned,n+7> order;
+    std::iota(order.begin(),order.end(),0);
+    for(int j=0;j<sites;++j)owner[j]=j<n?j:j%11==0?-5:-1;
+    for(int i=0;i<n;++i)p[i]={i,2,uint64_t(i+1)};
+    for(int i=0;i<sites;++i)
+        std::fill_n(&neighbors[12*i],12,i?i-1:n);
+    View v{};v.m=&m;v.s=&s;v.p=p.data();v.owner=owner.data();v.a=a.data();v.neighbors=neighbors.data();
+    auto other=owner;
+    std::memcpy(gpu.data(),p.data(),sizeof(p));
+    for(unsigned t=1;t<=2048;++t) {
+        s.seed=(uint64_t(rng())<<32)|rng();s.event=0xffffffffu-t;
+        s.selected=t==1?2:2+int(t&1);s.alpha=t%3==1?1.:t%3==0?.5:.001;
+        if(t==2)for(int i=0;i<n;++i)p[i].species=gpu[i].species=i%5?2+i%2:1;
+        if(t!=1)for(int& x:neighbors)x=int(rng()%sites);
+        const auto host=metal_abi::volume_step(v,t*n);
+        shader::VolumeStep cfg{};
+        std::memcpy(&cfg,&host,sizeof(cfg));
+        for(int i=0;i<n;++i) {
+            initialize_attempt(v,i);
+            const auto sample=shader::walk_sample(cfg.seed,cfg.event_id,i);
+            Random random(s.seed,s.event,i);
+            assert(int(sample.direction)==random.index(12));
+            const auto draw=metal_abi::limit(random.uniform());
+            assert(sample.draw.x==draw.high && sample.draw.y==draw.low);
+        }
+        for(int i=0;i<n;++i)if(a[i].pending)apply_attempt(v,i);
+        std::shuffle(order.begin(),order.end(),rng);
+        for(auto i:order)shader::propose_chain(paths.data(),locks.data(),cfg,gpu.data(),other.data(),neighbors.data(),i);
+        std::shuffle(order.begin(),order.end(),rng);
+        for(auto i:order)shader::apply_chain(paths.data(),locks.data(),cfg,gpu.data(),other.data(),i);
+        assert(other==owner && std::memcmp(gpu.data(),p.data(),sizeof(p))==0);
+        if(t==1)assert(owner[n]==0 && owner[n-1]==-1 && owner[0]==1);
+    }
+    std::printf("PASS Philox and batched volume: 2048 steps including a 513-slot chain\n");
+}
+
 int main(){
     using namespace resident;
     static_assert(sizeof(shader::Parameters)==sizeof(metal_abi::Parameters),"parameters");
@@ -109,8 +163,9 @@ int main(){
     std::mt19937 rng(12345);
     std::array<unsigned,n> order;
     std::iota(order.begin(),order.end(),0);
-    int retries=0;
-    for(int trial=0;trial<4096;++trial) {
+    int retries=0,recruitments=0;
+    std::array<unsigned,sites> locks{};
+    for(int trial=0;trial<8192;++trial) {
         Model m{};m.species=7;m.rules=5;m.capacity=n;m.sites=sites;
         // Competition for the same partner, annihilation, same-species
         // collisions and adsorption on support 5. Species 6 lives on 5.
@@ -120,11 +175,18 @@ int main(){
         m.rr[2]={2,2,2,3,-1,0,0,0.90};
         m.rr[3]={2,2,5,6,-1,0,0,0.95};
         m.rr[4]={2,2,6,6,-1,0,0,0.45};
+        const bool generated=trial>=4096 && trial<6144,recruit=trial>=6144;
+        if(recruit){
+            m.sp[2].recruits=1;m.sp[6].dimension=2;
+            m.rr[4]={2,2,6,6,6,0,0,1.};
+        }
         State s{};s.selected=2;s.event=trial+1;s.high=n;
         s.alpha=trial%3==0?1.:trial%3==1?0.25:0.37481923521;
         std::array<Particle,n> p{};
         std::array<Attempt,n> a{};
         std::array<int,sites> owner{};
+        std::array<int,sites*12> neighbors{};
+        for(auto& d:neighbors)d=int(rng()%sites);
         for(int i=0;i<sites;++i)owner[i]=i<n?i:(i%4?-1:-6);
         for(int i=0;i<n;++i) {
             int sp=i%7==0?6:i%5==0?3:2;
@@ -136,9 +198,11 @@ int main(){
             a[i]={i,int(rng()%sites),sp==2,0,p[i].id,draw};
         }
         auto initial=p;auto gpu_owner=owner;
-        View v{};v.m=&m;v.s=&s;v.p=p.data();v.owner=owner.data();v.a=a.data();
+        View v{};v.m=&m;v.s=&s;v.p=p.data();v.owner=owner.data();v.a=a.data();v.neighbors=neighbors.data();
+        if(generated || recruit)for(int i=0;i<n;++i)initialize_attempt(v,i);
         std::array<metal_abi::Work,n> jobs{};
-        auto host=metal_abi::prepare(v,jobs.data());
+        auto host=metal_abi::prepare(v,jobs.data(),generated);
+        host.last=(trial+1)*n;
         shader::Parameters cfg{};
         std::array<shader::Work,n> w{};
         std::array<shader::Particle,n> slots{};
@@ -146,18 +210,21 @@ int main(){
         std::memcpy(w.data(),jobs.data(),sizeof(w));
         std::memcpy(slots.data(),p.data(),sizeof(slots));
         for(int i=0;i<n;++i)if(a[i].pending)apply_attempt(v,i);
-        std::array<unsigned,sites> locks;locks.fill(~0u);
+        if(recruit)for(int i=0;i<n;++i)if(initial[i].species==2 && p[i].species==6 && p[i].site!=a[i].target)++recruitments;
         std::shuffle(order.begin(),order.end(),rng);
-        for(unsigned i:order)shader::reserve_sites(w.data(),locks.data(),cfg,i);
+        for(unsigned i:order)shader::reserve_sites(w.data(),locks.data(),cfg,slots.data(),neighbors.data(),i);
         std::shuffle(order.begin(),order.end(),rng);
         for(unsigned i:order)shader::apply_sites(w.data(),locks.data(),cfg,slots.data(),gpu_owner.data(),i);
         std::memcpy(initial.data(),slots.data(),sizeof(initial));
         v.p=initial.data();v.owner=gpu_owner.data();
-        for(int i=0;i<n;++i)if(w[i].src>=0){apply_attempt(v,i);++retries;}
+        std::memcpy(jobs.data(),w.data(),sizeof(w));
+        for(int i=0;i<n;++i)if(w[i].src>=0){metal_abi::ordered_retry(v,i,jobs[i]);++retries;}
         assert(gpu_owner==owner);
         assert(std::memcmp(initial.data(),p.data(),sizeof(p))==0);
     }
-    std::printf("PASS host shader semantics: 4096 permutations, %d ordered retries\n",retries);
+    assert(recruitments>0);
+    std::printf("PASS host shader semantics: 8192 permutations, %d ordered retries, %d recruitments\n",retries,recruitments);
+    chain_test(rng);
     volume_test<4,6>(rng,true,6*6*6*6*16);
     volume_test<513,1024>(rng,false,4096);
 }

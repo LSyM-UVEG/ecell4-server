@@ -3,8 +3,10 @@
 #include "MetalArguments.hpp"
 #include "MetalSource.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -19,13 +21,24 @@ class Dispatch final : public MetalExecutor {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> reserve,apply,volumeReserve=nil,volumeApply=nil;
-    id<MTLBuffer> slots,occupancy,locks,work;
+    id<MTLComputePipelineState> proposeChain=nil,applyChain=nil;
+    id<MTLBuffer> slots,occupancy,locks,work,geometry=nil;
     std::vector<int> deferred;
+    uint32_t last=0;
     bool cleanLocks=false;
+    const bool profile=std::getenv("LSYM_METAL_PROFILE")!=nullptr;
     id<MTLBuffer> allocate(size_t size) {
         id<MTLBuffer> buffer=[device newBufferWithLength:size options:MTLResourceStorageModeShared];
         checkMetal(buffer!=nil,"Metal shared buffer unavailable");
         return buffer;
+    }
+    id<MTLComputePipelineState> compile(id<MTLLibrary> library,NSString* name) {
+        NSError* failure=nil;
+        id<MTLFunction> fn=[library newFunctionWithName:name];
+        checkMetal(fn!=nil,"Metal kernel unavailable");
+        id<MTLComputePipelineState> pipeline=[device newComputePipelineStateWithFunction:fn error:&failure];
+        checkMetal(pipeline!=nil,"Metal pipeline: ",failure);
+        return pipeline;
     }
 public:
     explicit Dispatch(View v) {
@@ -38,80 +51,153 @@ public:
             NSString* source=[NSString stringWithUTF8String:metal_source];
             id<MTLLibrary> library=[device newLibraryWithSource:source options:nil error:&failure];
             checkMetal(library!=nil,"Metal compilation failed: ",failure);
-            reserve=[device newComputePipelineStateWithFunction:[library newFunctionWithName:@"reserve_sites"] error:&failure];
-            checkMetal(reserve!=nil,"Metal reservation pipeline: ",failure);
-            apply=[device newComputePipelineStateWithFunction:[library newFunctionWithName:@"apply_sites"] error:&failure];
-            checkMetal(apply!=nil,"Metal application pipeline: ",failure);
-            if(volume_only(*v.m)) {
-                volumeReserve=[device newComputePipelineStateWithFunction:[library newFunctionWithName:@"reserve_volume"] error:&failure];
-                checkMetal(volumeReserve!=nil,"Metal volume reservation pipeline: ",failure);
-                volumeApply=[device newComputePipelineStateWithFunction:[library newFunctionWithName:@"apply_volume"] error:&failure];
-                checkMetal(volumeApply!=nil,"Metal volume application pipeline: ",failure);
-            }
+            reserve=compile(library,@"reserve_sites");
+            apply=compile(library,@"apply_sites");
             slots=allocate(size_t(v.m->capacity)*sizeof(Particle));
             occupancy=allocate(size_t(v.m->sites)*sizeof(int));
             locks=allocate(occupancy.length);
             work=allocate(size_t(v.m->capacity)*sizeof(Work));
             std::memcpy(slots.contents,v.p,slots.length);
             std::memcpy(occupancy.contents,v.owner,occupancy.length);
+            // This table never changes. If one buffer cannot hold it, retain
+            // the CPU proposal path and the original shared-buffer semantics.
+            const size_t bytes=size_t(v.m->sites)*12*sizeof(int);
+            if(bytes<=device.maxBufferLength)
+                geometry=[device newBufferWithBytes:v.neighbors length:bytes options:MTLResourceStorageModeShared];
+            if(volume_only(*v.m)) {
+                volumeReserve=compile(library,@"reserve_volume");
+                volumeApply=compile(library,@"apply_volume");
+                if(geometry){
+                    proposeChain=compile(library,@"propose_chain");
+                    applyChain=compile(library,@"apply_chain");
+                }
+            }
         }
     }
     Particle* particles() override {return static_cast<Particle*>(slots.contents);}
     int* owners() override {return static_cast<int*>(occupancy.contents);}
 private:
-    template<class Config>
-    void submit(const Config& cfg, bool volume) {
+    id<MTLCommandBuffer> begin() {
         id<MTLCommandBuffer> command=[queue commandBuffer];
         checkMetal(command!=nil,"Metal command buffer unavailable");
-        if(!cleanLocks) {
-            id<MTLBlitCommandEncoder> reset=[command blitCommandEncoder];
-            checkMetal(reset!=nil,"Metal reset unavailable");
-            [reset fillBuffer:locks range:NSMakeRange(0,locks.length) value:255];
-            [reset endEncoding];
+        return command;
+    }
+    void reset(id<MTLCommandBuffer> command,uint8_t value) {
+        id<MTLBlitCommandEncoder> blit=[command blitCommandEncoder];
+        checkMetal(blit!=nil,"Metal reset unavailable");
+        [blit fillBuffer:locks range:NSMakeRange(0,locks.length) value:value];
+        [blit endEncoding];
+    }
+    uint32_t tickets(id<MTLCommandBuffer> command,uint32_t count) {
+        // Reinitialize once, at wraparound, or after the small-volume path.
+        if(!last || last>UINT32_MAX-count) {
+            reset(command,0);
+            last=0;
         }
         cleanLocks=false;
-        for(int stage=0;stage<2;++stage) {
-            id<MTLComputePipelineState> pipeline=volume ? (stage?volumeApply:volumeReserve) : (stage?apply:reserve);
-            id<MTLComputeCommandEncoder> encoder=[command computeCommandEncoder];
-            checkMetal(encoder!=nil,"Metal encoder unavailable");
-            [encoder setComputePipelineState:pipeline];
-            [encoder setBuffer:work offset:0 atIndex:0];
-            [encoder setBuffer:locks offset:0 atIndex:1];
-            [encoder setBytes:&cfg length:sizeof(cfg) atIndex:2];
-            if(stage) {
-                [encoder setBuffer:slots offset:0 atIndex:3];
-                [encoder setBuffer:occupancy offset:0 atIndex:4];
-            }
-            NSUInteger width=std::min<NSUInteger>(256,pipeline.maxTotalThreadsPerThreadgroup);
-            [encoder dispatchThreadgroups:MTLSizeMake((cfg.count+width-1)/width,1,1)
-                    threadsPerThreadgroup:MTLSizeMake(width,1,1)];
-            [encoder endEncoding];
-        }
+        last+=count;
+        return last;
+    }
+    template<class Config>
+    void encode(id<MTLCommandBuffer> command,id<MTLComputePipelineState> pipeline,const Config& cfg) {
+        id<MTLComputeCommandEncoder> encoder=[command computeCommandEncoder];
+        checkMetal(encoder!=nil,"Metal encoder unavailable");
+        [encoder setComputePipelineState:pipeline];
+        [encoder setBuffer:work offset:0 atIndex:0];
+        [encoder setBuffer:locks offset:0 atIndex:1];
+        [encoder setBytes:&cfg length:sizeof(cfg) atIndex:2];
+        [encoder setBuffer:slots offset:0 atIndex:3];
+        [encoder setBuffer:occupancy offset:0 atIndex:4];
+        [encoder setBuffer:(geometry ? geometry : occupancy) offset:0 atIndex:5];
+        NSUInteger width=std::min<NSUInteger>(256,pipeline.maxTotalThreadsPerThreadgroup);
+        [encoder dispatchThreadgroups:MTLSizeMake((cfg.count+width-1)/width,1,1)
+                threadsPerThreadgroup:MTLSizeMake(width,1,1)];
+        [encoder endEncoding];
+    }
+    void complete(id<MTLCommandBuffer> command,unsigned count) {
+        using Clock=std::chrono::steady_clock;
+        const auto start=profile?Clock::now():Clock::time_point{};
         [command commit];
         [command waitUntilCompleted];
         checkMetal(command.status==MTLCommandBufferStatusCompleted,"Metal execution failed: ",command.error);
-        cleanLocks=volume;
-        ++steps;
+        if(profile){
+            wait_ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count();
+            if(command.GPUStartTime>0 && command.GPUEndTime>=command.GPUStartTime)
+                gpu_ns+=uint64_t((command.GPUEndTime-command.GPUStartTime)*1.e9);
+        }
+        ++submissions;
+        steps+=count;
     }
 public:
+    bool advance_volume(View v) override {
+        // Counts and clocks do not depend on the displacements in this case.
+        // Never pre-schedule across a reaction, observation or live support.
+        if(!proposeChain || v.s->high<128)return false;
+        for(int s=0;s<v.m->species;++s)
+            if(std::isfinite(v.m->sp[s].dt) && v.s->counts[v.m->sp[s].location])return false;
+        const int limit=std::max(1,std::min(64,4194304/v.s->high));
+        while(!v.s->done) {
+            @autoreleasepool {
+                id<MTLCommandBuffer> command=nil;
+                int count=0;
+                while(count<limit) {
+                    select_event(v);
+                    if(v.s->done)break;
+                    if(v.s->selected<0 || !v.s->counts[v.s->selected])continue;
+                    if(!command)command=begin();
+                    const auto cfg=volume_step(v,tickets(command,v.s->high));
+                    encode(command,proposeChain,cfg);
+                    encode(command,applyChain,cfg);
+                    ++count;
+                    ++v.s->rounds;
+                }
+                if(count){complete(command,count);generated+=count;}
+            }
+        }
+        return true;
+    }
+    bool generates(View v) const override {
+        const auto& walker=v.m->sp[v.s->selected];
+        return geometry && !volumeReserve && walker.dimension==3 && !walker.recruits;
+    }
     void dispatch(View v) override {
         @autoreleasepool {
-            // A support represented by a live slot needs the general semantics.
-            if(volumeReserve && !v.s->counts[v.m->sp[v.s->selected].location]) {
+            const int selected=v.s->selected;
+            if(!v.s->counts[selected])return;
+            if(volumeReserve && !v.s->counts[v.m->sp[selected].location]) {
                 auto moves=static_cast<Move*>(work.contents);
                 const Diffusion cfg=prepare_volume(v,moves,deferred);
-                if(cfg.count)submit(cfg,true);
+                if(cfg.count){
+                    auto command=begin();
+                    if(!cleanLocks)reset(command,255);
+                    encode(command,volumeReserve,cfg);
+                    encode(command,volumeApply,cfg);
+                    complete(command,1);
+                    last=0;
+                    cleanLocks=true;
+                }
                 finish_volume(v,deferred);
+                ordered+=deferred.size();
+                return;
+            }
+            if(!geometry && v.m->sp[selected].recruits){
+                for(int i=0;i<v.s->high;++i)if(v.a[i].pending){apply_attempt(v,i);++ordered;}
                 return;
             }
             auto jobs=static_cast<Work*>(work.contents);
-            const Parameters cfg=prepare(v,jobs);
-            if(!cfg.count)return;
-            submit(cfg,false);
-            // Winners commute with all earlier attempts. Complete the pending
-            // suffix in logical order, checking original identities even when
-            // an earlier reaction has consumed the attempted molecule.
-            for(int i=0;i<cfg.count;++i)if(jobs[i].src>=0)apply_attempt(v,i);
+            Parameters cfg=prepare(v,jobs,generates(v));
+            auto command=begin();
+            cfg.last=tickets(command,cfg.count);
+            encode(command,reserve,cfg);
+            encode(command,apply,cfg);
+            complete(command,1);
+            generated+=cfg.generate;
+            // Conflicts and possible recruitment contacts keep their original
+            // identity, draw and priority. Recheck all live neighbors in order.
+            for(int i=0;i<cfg.count;++i)if(jobs[i].src>=0){
+                ordered_retry(v,i,jobs[i]);
+                ++ordered;
+            }
         }
     }
 };
