@@ -65,7 +65,7 @@ def check(name, data, bounds, seed, validate):
             if backend == "metal" and name.startswith("volume-"):
                 # The blocked control distinguishes the compact path from the
                 # old unconditional dispatch. Require real work on all others.
-                assert (sim.metal_steps > 0) == (name != "volume-blocked"), (name, sim.metal_steps)
+                assert (sim.metal_steps > 0) == (not name.startswith("volume-blocked")), (name, sim.metal_steps)
             sim.restore(cp)
             for i, t in enumerate(bounds[1:], 1):
                 sim.run_until(t, blocks=9-blocks if blocks else 0, lanes=128)
@@ -122,9 +122,11 @@ for seed in (42, 1005, 2**64-1):
           [.125, .1875, .25, .6], seed, vacancy_chain)
     check("volume-blocked", fixture([2]*32, {2: .125}, {i: (i+1)%32 for i in range(32)}, []),
           [.125, .1875, .25, .6], seed, stationary)
+    check("volume-blocked-127", fixture([2]*127, {2: .125}, {i: (i+1)%127 for i in range(127)}, []),
+          [.125, .1875, .25, .6], seed, stationary)
     # Cross the 8 x 32 direct-register limit in both directions. The first
     # observation is a fractional move. Restart it with a different launch.
-    for n in (255, 256, 257, 2049):
+    for n in (127, 128, 129, 255, 256, 257, 2049):
         data = fixture([2 + i % 3 for i in range(n)], {2: .03125, 3: .0625},
                        {i: (i+n) % (2*n) for i in range(2*n)}, [], sites=2*n, alpha={3: .625})
         check("volume-%d" % n, data, [.015625, .046875, .125, .1501], seed, pure_volume)

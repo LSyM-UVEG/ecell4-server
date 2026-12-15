@@ -27,7 +27,7 @@ class Dispatch final : public MetalExecutor {
     id<MTLBuffer> proposals=nil;
     uint64_t batchSeed=0,batchFirst=0,batchEnd=0;
     int batchStride=0;
-    static constexpr int maxSlots=32768, maxDraws=262144;
+    static constexpr int minVolumeSlots=128, maxSlots=32768, maxDraws=262144;
     std::vector<int> deferred;
     uint32_t last=0;
     bool cleanLocks=false;
@@ -88,7 +88,11 @@ public:
                     applyChain=compile(library,@"apply_chain");
                 }
             }
-            if((!volumeReserve || !chainDevice) && !std::getenv("LSYM_METAL_DIRECT")) {
+            // Below the volume threshold the compact path can reject an
+            // entirely blocked row without any Metal submission. A rule-free
+            // model has a fixed high water mark for the whole run.
+            if((!volumeReserve || (!chainDevice && v.s->high>=minVolumeSlots && v.s->high<=maxSlots))
+               && !std::getenv("LSYM_METAL_DIRECT")) {
                 // A fixed 4 MiB working set. Retain the direct encoder when
                 // the allocation fails or the live slot range grows too far.
                 proposals=[device newBufferWithLength:size_t(maxDraws)*sizeof(Proposal)
@@ -186,7 +190,7 @@ public:
     bool advance_volume(View v) override {
         // Counts and clocks do not depend on the displacements in this case.
         // Never pre-schedule across a reaction, observation or live support.
-        if(!proposeChain || v.s->high<128)return false;
+        if(!proposeChain || v.s->high<minVolumeSlots)return false;
         for(int s=0;s<v.m->species;++s)
             if(std::isfinite(v.m->sp[s].dt) && v.s->counts[v.m->sp[s].location])return false;
         const int limit=std::max(1,std::min(64,4194304/v.s->high));
