@@ -12,7 +12,16 @@ import sys
 DEFAULT_PORT = 62491
 FALLBACK_PORT = 8765
 PORT_UNAVAILABLE = {errno.EACCES, errno.EADDRINUSE, 10013, 10048}
-ENGINE_RELEASE = "20261216-engine-version"
+ENGINE_RELEASE = "20261216-auto-frame"
+
+
+def supports_resident_sources():
+    """Check the resident ABI without creating a CUDA context."""
+    try:
+        from lsym_resident import library
+        return hasattr(library(optional=True), "resident_create_sources")
+    except (ImportError, OSError, RuntimeError, AttributeError):
+        return False
 
 
 def spatiocyte_executors():

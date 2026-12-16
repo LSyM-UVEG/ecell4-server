@@ -10,6 +10,23 @@
   umbrales en GPU y mantiene el orden canónico en CPU. El [motor residente](backends/cuda/resident/README.md)
   ejecuta también la difusión, las reacciones y el generador Philox en GPU.
 
+### Captura superficial en unidades físicas
+
+En Windows y Linux, `simulation.surface_capture_distance` es opcional. Para el
+proyecto del editor se expresa en µm. Por ejemplo, `0.05` fija 50 nm entre
+centros tanto con radio de vóxel de 25 nm como de 12,5 nm. Dentro de Python
+se llama a `world.set_surface_capture_distance(0.05)` antes de construir el
+simulador. La propiedad requiere una red HCP y una membrana fija compartida.
+Omitirla conserva el vecino inmediato, la trayectoria y el consumo de números
+aleatorios de esa ruta. En un checkpoint exacto se conserva la identidad del
+motor, el alcance y la configuración de muestreo.
+
+El alcance es independiente del radio. La discretización de los sitios y la
+liberación de productos siguen dependiendo de la red. Las pruebas cortas de
+BIND y REMOVE no superan el contraste entre radios. Consultar el
+[informe de equivalencia](../../docs/surface-capture-20261216.md) antes de
+transferir un modelo entre resoluciones.
+
 La [batería de diez simulaciones independientes de MinDE](../../docs/resident-diversity-20261214.md)
 se ejecuta desde la raíz con `python -B projects/engine/tests/run_resident_diversity.py`.
 Añadir `--full` para contrastar las medias con la canónica y medir los tres
@@ -38,8 +55,8 @@ downloads only the checksum-pinned `greens_functions` dependency. The maintained
 source sorts species by their serial/name before registering Spatiocyte events. Reaction definitions, rates, and the RNG
 algorithm are preserved. The patched extension exposes
 `__lsym_reproducibility__ = "sorted-species-v1"` and its wheel version is
-`2.1.2+lsym.7` (canonical), `2.1.2+lsym.7.threads` (threads) or
-`2.1.2+lsym.7.cuda1` (hybrid CUDA).
+`2.1.2+lsym.8` (canonical), `2.1.2+lsym.8.threads` (threads) or
+`2.1.2+lsym.8.cuda1` (hybrid CUDA).
 The sorting fix originally shipped in the earlier `lsym.1`/`lsym.2` builds.
 
 La revisión `lsym.4` corrige errores científicos de eventos, canales competidores,

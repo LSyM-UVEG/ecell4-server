@@ -344,6 +344,16 @@ public:
 
     Real voxel_radius() const { return get_root()->voxel_radius(); }
 
+    // Zero retains native nearest-neighbour kinetics. The distance is
+    // centre-to-centre, in the same length units as the world.
+    void set_surface_capture_distance(Real distance);
+    Real surface_capture_distance() const { return surface_capture_distance_; }
+    bool extended_surface_capture() const {
+        return surface_capture_distance_ > 2 * voxel_radius();
+    }
+    const std::vector<std::int32_t>& surface_contacts();
+    bool uses_surface_contacts(const Species& walker, const Model& model);
+
     Real voxel_volume() const { return get_root()->voxel_volume(); }
 
     Real get_volume(const Species &sp) const
@@ -1002,6 +1012,9 @@ protected:
 
     std::weak_ptr<Model> model_;
     molecule_info_cache_t molecule_info_cache_;
+    Real surface_capture_distance_ = 0;
+    std::vector<std::int32_t> surface_contacts_;
+    std::uint64_t capture_revision_ = 0, capture_neighbors_ = 0;
 }; // namespace spatiocyte
 
 inline SpatiocyteWorld *create_spatiocyte_world_cell_list_impl(

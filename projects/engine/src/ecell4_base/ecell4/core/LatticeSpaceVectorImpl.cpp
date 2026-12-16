@@ -316,6 +316,7 @@ bool LatticeSpaceVectorImpl::remove_voxel(const coordinate_type &coord)
         if (vp->remove_voxel_if_exists(coord))
         {
             note_cuda_change(coord);
+            if (track_supports_ && vp->is_structure()) ++support_revision_;
             voxels_.at(coord) = location_ptr;
             location_ptr->add_voxel(
                 coordinate_id_pair_type(ParticleID(), coord));
@@ -387,6 +388,7 @@ LatticeSpaceVectorImpl::move_(coordinate_type from, coordinate_type to,
 
     from_vp->replace_voxel(from, to, candidate);
     note_cuda_change(from);
+    if (track_supports_ && from_vp->is_structure()) ++support_revision_;
     voxels_.at(from) = to_vp;
 
     to_vp->replace_voxel(to, from);
@@ -430,6 +432,7 @@ LatticeSpaceVectorImpl::move_(coordinate_id_pair_type &info, coordinate_type to)
 
     info.coordinate = to;
     note_cuda_change(from);
+    if (track_supports_ && from_vp->is_structure()) ++support_revision_;
     voxels_.at(from) = to_vp;
 
     // to_vp->replace_voxel(to, coordinate_id_pair_type(ParticleID(), from));
@@ -484,6 +487,7 @@ bool LatticeSpaceVectorImpl::update_voxel(const ParticleID &pid,
             }
         }
         note_cuda_change(from_coord);
+        if (track_supports_ && (old_vp->is_structure() || new_vp->is_structure())) ++support_revision_;
         voxels_.at(from_coord) = old_location;
 
         new_vp->add_voxel(coordinate_id_pair_type(pid, to_coord));
@@ -497,6 +501,7 @@ bool LatticeSpaceVectorImpl::update_voxel(const ParticleID &pid,
 
     new_vp->add_voxel(coordinate_id_pair_type(pid, to_coord));
     note_cuda_change(to_coord);
+    if (track_supports_ && new_vp->is_structure()) ++support_revision_;
     voxels_.at(to_coord) = new_vp;
     return true;
 }
@@ -513,6 +518,7 @@ bool LatticeSpaceVectorImpl::add_voxel(const Species &sp, const ParticleID &pid,
     location->remove_voxel_if_exists(coordinate);
     vpool->add_voxel(coordinate_id_pair_type(pid, coordinate));
     note_cuda_change(coordinate);
+    if (track_supports_ && vpool->is_structure()) ++support_revision_;
     voxels_.at(coordinate) = vpool;
 
     return true;
@@ -537,6 +543,8 @@ bool LatticeSpaceVectorImpl::add_voxels(
     {
         const ParticleID pid(voxel.first);
         const coordinate_type coord(voxel.second);
+        // Bulk placement can overwrite an unrelated location.
+        ++support_revision_;
         get_voxel_pool_at(coord)->remove_voxel_if_exists(coord);
         mtb->add_voxel(coordinate_id_pair_type(pid, coord));
         note_cuda_change(coord);

@@ -70,7 +70,8 @@ def verify(binary, source_dir):
         versions[package] = next(line.split(": ", 1)[1] for line in metadata.splitlines()
                                  if line.startswith("Version: "))
     assert versions["ecell4"] == "1.2.5" and versions["h5py"] == "3.15.1", versions
-    assert versions["ecell4_base"] in ("2.1.2+lsym.4", "2.1.2+lsym.4.threads", "2.1.2+lsym.5", "2.1.2+lsym.5.threads", "2.1.2+lsym.5.cuda1", "2.1.2+lsym.6", "2.1.2+lsym.6.threads", "2.1.2+lsym.6.cuda1", "2.1.2+lsym.7", "2.1.2+lsym.7.threads", "2.1.2+lsym.7.cuda1"), versions
+    assert versions["ecell4_base"] in ("2.1.2+lsym.4", "2.1.2+lsym.4.threads", "2.1.2+lsym.5", "2.1.2+lsym.5.threads", "2.1.2+lsym.5.cuda1", "2.1.2+lsym.6", "2.1.2+lsym.6.threads", "2.1.2+lsym.6.cuda1", "2.1.2+lsym.7", "2.1.2+lsym.7.threads", "2.1.2+lsym.7.cuda1",
+                    "2.1.2+lsym.8", "2.1.2+lsym.8.threads", "2.1.2+lsym.8.cuda1"), versions
     with binary.open("rb") as stream:
         binary_hash = hashlib.file_digest(stream, "sha256").hexdigest()
     return {"binary": str(binary), "size": binary.stat().st_size, "sha256": binary_hash,

@@ -389,10 +389,27 @@ def validate_cuda_checkpoint(payload, cfg, run, step, stride, origin):
     raw = base64.b64decode(saved["state"], validate=True)
     if len(raw) != layout.size:
         raise ValueError("Invalid CUDA state length")
+    # A reversible degradation can also be a source in its reverse direction.
+    # Only source models carry this extension. Validate before starting CUDA.
+    has_source = any(not rule.get("reactants") or
+                     (rule.get("reversible") and not rule.get("products") and (rule.get("kr") or 0) > 0)
+                     for rule in payload["request"].get("reactions", []))
+    if has_source != ("source_clock" in saved):
+        raise ValueError("Missing or unexpected CUDA source clock")
+    if has_source:
+        source = base64.b64decode(saved["source_clock"], validate=True)
+        if (len(source) != 24 + 32 or
+                hashlib.sha256(bytes.fromhex(saved["model"]) + raw + source[:24]).digest() != source[24:]):
+            raise ValueError("Invalid CUDA source clock checksum")
+        attempts, rejected, arrival = struct.unpack_from("<QQd", source)
     fields = layout.unpack(raw)
     seed, event, elapsed, end, alpha, high, selected, partial, done, error, _ = fields[:11]
     counts, active, due = fields[11:43], fields[43:75], fields[75:]
     expected = sampling_time(cfg, step)
+    if has_source and (rejected > attempts or attempts > event or
+                       (step == 0 and (attempts or arrival != 0)) or
+                       (step > 0 and not arrival > elapsed)):
+        raise ValueError("Invalid CUDA source clock")
     if (type(cfg.get("random_seed")) is not int or seed != (cfg["random_seed"] + run) % 2**31
             or seed != saved["seed"] or event != saved["event"] or event >= 2**32
             or (step == 0) != (event == 0) or not math.isfinite(alpha)

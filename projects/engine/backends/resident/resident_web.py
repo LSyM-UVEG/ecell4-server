@@ -90,13 +90,16 @@ class Run:
             state.done = 1
         # Philox is addressed by (seed, event, slot, draw). No partial
         # stream survives a completed walk. Keep holes and IDs in slot order.
-        return dict(version=VERSION, implementation=IMPLEMENTATION, backend='cuda',
+        saved = dict(version=VERSION, implementation=IMPLEMENTATION, backend='cuda',
                     platform=sys.platform, model=self.engine.prepared.fingerprint,
                     seed=state.seed, event=state.event, time=state.time,
                     state=base64.b64encode(bytes(state)).decode('ascii'),
                     slots=base64.b64encode(particles[:state.high].tobytes()).decode('ascii'),
                     owners_sha256=hashlib.sha256(owners).hexdigest(),
                     blocks=self.engine.last_blocks)
+        if self.engine.prepared.source_products is not None:
+            saved['source_clock'] = base64.b64encode(self.engine.source_checkpoint(state)).decode('ascii')
+        return saved
 
     def restore_recovery(self, saved, rows):
         import base64
@@ -132,7 +135,10 @@ class Run:
             raise ValueError("CUDA checkpoint occupancy differs from the original lattice")
         # Simulator.restore also validates the model, backend, IDs, support,
         # counts and slot ownership before the resident C++ restore.
-        self.engine.restore(dict(saved, state=raw, particles=particles.tobytes(), owners=owners.tobytes()))
+        checkpoint = dict(saved, state=raw, particles=particles.tobytes(), owners=owners.tobytes())
+        if 'source_clock' in saved:
+            checkpoint['source_clock'] = base64.b64decode(saved['source_clock'], validate=True)
+        self.engine.restore(checkpoint)
         self.clock = state.time
         self.counts = dict(zip(prepared.names, state.counts))
         self.rows = rows
@@ -144,7 +150,8 @@ class Run:
         self.engine.close()
 
 
-def select_execution(requested, seed, model, world, simulator, observer, names, interval, *, frame_time=None):
+def select_execution(requested, seed, model, world, simulator, observer, names, interval, *,
+                     frame_time=None, source_executor=None):
     if not math.isfinite(interval) or interval <= 0:
         raise ValueError("Invalid count interval")
     info = dict(requested=requested, seed=seed, actual='native')
@@ -168,9 +175,16 @@ def select_execution(requested, seed, model, world, simulator, observer, names, 
 
     actual = requested
     if requested == 'auto':
-        from ecell4_base.core import Species
-        size = sum(world.num_molecules(Species(name)) for name in names)
-        actual = ('metal' if sys.platform == 'darwin' else 'cuda') if size >= 4096 else 'cpu'
+        gpu = 'metal' if sys.platform == 'darwin' else 'cuda'
+        if frame_time is not None:
+            # Preserve the originating executor even below the startup
+            # threshold. Old frames without metadata try the local GPU.
+            actual = source_executor if source_executor in ('cpu', 'threads', gpu) else gpu
+            info['source_executor'] = source_executor
+        else:
+            from ecell4_base.core import Species
+            size = sum(world.num_molecules(Species(name)) for name in names)
+            actual = gpu if size >= 4096 else 'cpu'
     try:
         threads = workers if actual in ('threads', 'metal') else 1
         engine = prepared.instantiate(simulator, seed, 'cpu' if actual == 'threads' else actual, threads)

@@ -166,6 +166,7 @@ class ECell4Parser:
             "numSnapshots": self._int(cfg.get("num_snapshots") if cfg.get("num_snapshots") is not None else cfg.get("numSnapshots")) or 20,
             "randomSeed": self._int(cfg.get("random_seed") if cfg.get("random_seed") is not None else cfg.get("randomSeed")),
             "voxelRadius": self._num(cfg.get("voxel_radius") if cfg.get("voxel_radius") is not None else cfg.get("voxelRadius")),
+            "surfaceCaptureDistance": self._num(cfg.get("surface_capture_distance", cfg.get("surfaceCaptureDistance"))),
         }
 
     def _parseObservers(self):
@@ -196,14 +197,14 @@ class ECell4Parser:
                 raise ValueError("Invalid Spatiocyte executor")
             frame = self.raw.get("initial_state") or {}
             restore_rng = frame.get("random_state") and frame.get("restore_random_state", True)
-            # A spatial frame supplies new initial positions, not a native
-            # event queue. Keep automatic replay and native RNG handling intact.
-            if ((cfg["checkpointsEnabled"] and self.executor != "cuda") or cfg["saveRandomState"] or restore_rng
-                    or (frame and self.executor not in ("cpu", "threads", "cuda"))):
+            # Only positions are portable between executors. Exact continuation
+            # and the native RNG keep their existing engine requirements.
+            if (cfg["checkpointsEnabled"] and self.executor != "cuda") or cfg["saveRandomState"] or restore_rng:
                 self.native_reason = "continuation"
-            # Preserve the native trajectory for existing automatic projects
-            # with explicit sites. All explicit resident executors can opt in.
-            elif len(self.observers) != 1 or (self.structureSites and self.executor == "auto"):
+            elif self.executor == "auto" and frame.get("source_executor") == "native":
+                self.native_reason = "source"
+            # Keep the original automatic policy for fresh models with sites.
+            elif len(self.observers) != 1 or (self.structureSites and not frame and self.executor == "auto"):
                 self.native_reason = "model"
             if self.native_reason and self.executor not in ("auto", "native"):
                 raise ValueError("This model, observer or continuation requires native Spatiocyte")
@@ -369,6 +370,8 @@ class ECell4Parser:
             lines.append(f'world = {solver}.World(Real3({side}, {side}, {side}){vr_str})')
         
         lines.append("world.bind_to(model)")
+        if solver == "spatiocyte" and sim["surfaceCaptureDistance"] is not None:
+            lines.append(f'world.set_surface_capture_distance({sim["surfaceCaptureDistance"]!r})')
         if sim.get("randomSeed") is not None and solver != "ode":
             lines.append(f'world.rng().seed({sim["randomSeed"]})')
         lines.append("")
@@ -506,13 +509,13 @@ class ECell4Parser:
         lines.append("")
         return "\n".join(lines)
 
-    def _genSimulator(self):
+    def _genSimulator(self, *, variable_origin=False):
         solver = self.simulation["solver"]
         lines = ["\n# --- Simulator ---"]
         # Resident clocks and event counters start locally at zero. Only
         # observations and progress carry the absolute source frame time.
         origin = 0.0 if self.resident else self.simulation["startTime"]
-        lines.append(f"world.set_t({origin!r})")
+        lines.append("world.set_t(origin)" if variable_origin else f"world.set_t({origin!r})")
         lines.append(f'sim = {solver}.Simulator(world, model)')
         lines.append("sim.initialize()\n")
         return "\n".join(lines)
@@ -547,8 +550,9 @@ class ECell4Parser:
         schedule_cfg = self.raw.get("simulation") or self.raw.get("config") or {}
         _, snapshot_stride, steps = snapshot_schedule(schedule_cfg)
         # Each repeat restores the same state and absolute frame time before scheduling events.
+        auto_frame = bool(self.resident and frame and self.executor == "auto")
         setup = "\n".join([self._genWorld(), self._genStructures(), self._genInitialConditions(),
-                            self._genSimulator(), self._genObservers()])
+                            self._genSimulator(variable_origin=auto_frame), self._genObservers()])
         if cfg.get("randomSeed") is not None:
             setup = setup.replace(f".seed({cfg['randomSeed']})", f".seed(({cfg['randomSeed']} + run_i) % (2**31))")
         lines = ["\n# --- Independent runs and real progress ---", "import json, os, time", sampling_source(), f"sampling_config = {schedule_cfg!r}"]
@@ -560,7 +564,7 @@ class ECell4Parser:
                        [str(root / name) for name in ("resident", "cuda/resident")])
             lines += ["import sys", f"sys.path[:0] = {folders!r}", "from resident_web import select_execution",
                       "execution_runs = []"]
-        lines += ["def initialize_run(run_i):"]
+        lines += ["def initialize_run(run_i, origin=0.0):" if auto_frame else "def initialize_run(run_i):"]
         lines += ["    " + line for line in setup.splitlines()]
         if restore_rng:
             lines += [f"    rng_store.restore(world.rng(), {restore_rng!r})"]
@@ -585,8 +589,15 @@ class ECell4Parser:
             names = [sp["name"] for sp in self.species]
             interval = self.observers[number_index]["interval"]
             frame_time = cfg["startTime"] if frame else None
-            lines += [f"    world, sim, number_observer, info = select_execution({self.executor!r}, ({cfg['randomSeed']} + run_i) % (2**31), model, world, sim, number_observer, {names!r}, {interval!r}, frame_time={frame_time!r})",
+            previous = frame.get("source_executor") if auto_frame else None
+            lines += [f"    world, sim, number_observer, info = select_execution({self.executor!r}, ({cfg['randomSeed']} + run_i) % (2**31), model, world, sim, number_observer, {names!r}, {interval!r}, frame_time={frame_time!r}, source_executor={previous!r})",
                       "    execution_runs.append(info)"]
+            if auto_frame:
+                # If preparation rejected the resident model, create the
+                # native event queue at the frame's absolute time before any
+                # sample is taken. Never advance it through the old segment.
+                lines += ["    if info['actual'] == 'native':",
+                          f"        world, sim, observers, number_observer = initialize_run(run_i, {frame_time!r})"]
         if save_rng:
             names = ", ".join(repr(sp["name"]) for sp in self.species)
             lines += ["    def capture_rng_frame():",
@@ -610,7 +621,7 @@ class ECell4Parser:
             lines += ["        if info['actual'] != 'native':",
                       f"            if (step_i + 1) % {snapshot_stride}: continue",
                       "            sim.advance_to(target)",
-                      "        else: sim.run(max(0.0, target - sim.t()), observers)"]
+                      f"        else: sim.run(max(0.0, target + {cfg['startTime']!r} - sim.t()), observers)"]
         else:
             lines += ["        sim.run(max(0.0, target - sim.t()), observers)"]
         if spatial:

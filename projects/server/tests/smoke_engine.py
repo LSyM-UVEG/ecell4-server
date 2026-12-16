@@ -154,7 +154,8 @@ def verify(binary, folder):
             else:
                 raise AssertionError("POST /version should return 405")
             assert native["native_revision"] == "sorted-species-v1", native
-            assert native["ecell4_base"] in ("2.1.2+lsym.4", "2.1.2+lsym.4.threads", "2.1.2+lsym.5", "2.1.2+lsym.5.threads", "2.1.2+lsym.5.cuda1", "2.1.2+lsym.6", "2.1.2+lsym.6.threads", "2.1.2+lsym.6.cuda1", "2.1.2+lsym.7", "2.1.2+lsym.7.threads", "2.1.2+lsym.7.cuda1"), native
+            assert native["ecell4_base"] in ("2.1.2+lsym.4", "2.1.2+lsym.4.threads", "2.1.2+lsym.5", "2.1.2+lsym.5.threads", "2.1.2+lsym.5.cuda1", "2.1.2+lsym.6", "2.1.2+lsym.6.threads", "2.1.2+lsym.6.cuda1", "2.1.2+lsym.7", "2.1.2+lsym.7.threads", "2.1.2+lsym.7.cuda1",
+                    "2.1.2+lsym.8", "2.1.2+lsym.8.threads", "2.1.2+lsym.8.cuda1"), native
             assert native["native_checkpoint"] == "ecell4-native-exact-v1", native
             assert "exact-checkpoints-v1" in native["capabilities"], native
             ast.parse(request(url, "/generate_script", payload)["code"])

@@ -23,7 +23,7 @@ sys.dont_write_bytecode = True
 from source_tools import configure_temporary_storage, load_lock, prepare_source
 configure_temporary_storage()
 
-BASE_VERSION = "2.1.2+lsym.7"
+BASE_VERSION = "2.1.2+lsym.8"
 VERSION = BASE_VERSION
 REVISION = "sorted-species-v1"
 SOURCES = {name: (spec["url"], spec["sha256"])

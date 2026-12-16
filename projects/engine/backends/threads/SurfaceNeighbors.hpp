@@ -2,6 +2,7 @@
 #define LSYM_SURFACE_NEIGHBORS_HPP
 #include "ThreadPool.hpp"
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <ecell4/spatiocyte/SurfaceStencil.hpp>
 #include <ecell4/spatiocyte/BulkCompute.hpp>
@@ -44,6 +45,46 @@ inline void prepare_surface_neighbors(
         for (auto i = begin; i < end; ++i)
             result[i] = ecell4::spatiocyte::collect_surface_mask(space, molecules[i].coordinate, dimensions);
     });
+}
+
+// The canonical visitor enumerates every row. Each worker writes only its
+// own relative offsets and tail. Flatten in site order, not completion order.
+template<class Visitor>
+void prepare_surface_contacts(ThreadPool& pool, std::size_t sites, Visitor visit,
+                              std::vector<std::int32_t>& table) {
+    using Index = std::int32_t;
+    constexpr std::size_t chunk = 4096;
+    constexpr std::size_t limit = std::numeric_limits<Index>::max();
+    const auto blocks = (sites + chunk - 1) / chunk;
+    std::vector<std::vector<Index>> tails(blocks);
+    pool.parallel_for(blocks, 1, [&](std::size_t begin, std::size_t end) {
+        std::vector<Index> row;
+        for (auto block = begin; block < end; ++block) {
+            auto& tail = tails[block];
+            const auto stop = std::min(sites, (block + 1) * chunk);
+            for (auto i = block * chunk; i < stop; ++i) {
+                table[i] = static_cast<Index>(tail.size());
+                visit(i, row);
+                if (row.empty()) continue;
+                if (row.size() - 1 > limit - tail.size())
+                    throw std::length_error("Surface capture block exceeds index range");
+                tail.insert(tail.end(), row.begin() + 1, row.end());
+            }
+        }
+    });
+    std::size_t size = sites + 1;
+    for (const auto& tail : tails) {
+        if (tail.size() > limit - size)
+            throw std::length_error("Surface capture table exceeds index range");
+        size += tail.size();
+    }
+    table.reserve(size);
+    for (std::size_t block = 0; block < blocks; ++block) {
+        const auto stop = std::min(sites, (block + 1) * chunk);
+        for (auto i = block * chunk; i < stop; ++i)
+            table[i] += static_cast<Index>(table.size());
+        table.insert(table.end(), tails[block].begin(), tails[block].end());
+    }
 }
 
 inline void prepare_volume_neighbors(ThreadPool& pool,

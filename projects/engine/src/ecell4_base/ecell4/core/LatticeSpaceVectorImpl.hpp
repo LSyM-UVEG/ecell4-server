@@ -98,6 +98,10 @@ public:
     }
     void end_write_probe() { write_probe_=nullptr; }
     std::uint64_t neighbor_revision() const { return neighbor_revision_; }
+    // Surface encounter lists depend on the underlying supports. An ordinary
+    // molecular hop exchanges occupancies without changing these supports.
+    std::uint64_t support_revision() const { return support_revision_; }
+    void track_supports() { track_supports_ = true; }
 #ifdef ECELL4_CUDA
     bool cuda_periodic_site(coordinate_type coord) const { return voxels_.at(coord) == periodic_; }
     // Bounded journal of occupancy writes. Device mirrors acknowledge only
@@ -168,6 +172,7 @@ protected:
     }
     void invalidate_cuda() {
         ++neighbor_revision_;
+        ++support_revision_;
 #ifdef ECELL4_CUDA
         cuda_full_ = true; cuda_changes_.clear();
 #endif
@@ -180,6 +185,8 @@ protected:
     bool is_periodic_;
     WriteProbe* write_probe_=nullptr;
     std::uint64_t neighbor_revision_=0;
+    std::uint64_t support_revision_=0;
+    bool track_supports_=false;
 
     voxel_container voxels_;
 

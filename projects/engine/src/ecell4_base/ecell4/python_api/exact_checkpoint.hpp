@@ -186,6 +186,8 @@ struct ExactCheckpointAccess {
         auto out = base(sim, "spatiocyte");
         for (auto item : execution_identity(sim)) out[item.first] = item.second;
         auto& world = *sim.world();
+        if (world.surface_capture_distance() > 0)
+            out["surface_capture_distance"] = world.surface_capture_distance();
         out["particle_id_lot"] = std::to_string(world.sidgen_.next_.lot());
         out["particle_id_serial"] = std::to_string(world.sidgen_.next_.serial());
         cp::list spaces;
@@ -252,6 +254,10 @@ struct ExactCheckpointAccess {
         require(data.contains("execution_threads") && integer(data["execution_threads"], 256) >= 1,
                 "Invalid checkpoint thread count");
         auto& world = *sim.world();
+        const auto capture_distance = data.contains("surface_capture_distance")
+            ? cp::cast<double>(data["surface_capture_distance"]) : 0.;
+        require(capture_distance == world.surface_capture_distance(),
+                "Checkpoint surface capture distance changed");
         auto spaces = cp::cast<cp::list>(data["spaces"]);
         auto known = world.list_species();
         for (const auto& sp : sim.model()->list_species())

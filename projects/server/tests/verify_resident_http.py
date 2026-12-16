@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 
-from verify_workflow_http import payload, request, running_engine, stream
+from verify_workflow_http import frame as saved_frame, payload, request, running_engine, stream
 
 
 def fixture():
@@ -68,6 +68,20 @@ def verify(url):
                         assert row[1:] == counts
         assert fields == reference, choice
         print("PASS", choice, runs[0], flush=True)
+    if gpu in executors:
+        # A small frame must keep its GPU even though a fresh auto run
+        # with this population would choose a single CPU thread.
+        point = saved_frame(result, -1)
+        point.update(source_executor=gpu, source_time=240.0)
+        continued = dict(body, initial_conditions=[], initial_state=point,
+                         simulation=dict(config, spatiocyte_executor="auto", repeat_count=1))
+        resumed = request(url, "/simulate", continued)
+        run, = resumed["execution"]["runs"]
+        assert run["actual"] == gpu and run["requested"] == "auto", run
+        assert run["metal_steps" if gpu == "metal" else "blocks"] > 0, run
+        assert resumed["history_times"][0] == 240 and resumed["history_times"][-1] == 240.125
+        assert resumed["positions_history"][0] == result["positions_history"][-1]
+        print("PASS auto frame", gpu, run, flush=True)
     config.update(spatiocyte_executor="auto", save_random_state=True)
     saved = request(url, "/simulate", body)
     assert saved["execution"]["runs"][0]["actual"] == "native" and saved["rng_frames"]

@@ -65,6 +65,13 @@ def validate_request(raw):
     voxel = cfg.get("voxel_radius", cfg.get("voxelRadius", 0.025))
     if voxel is not None:
         number(voxel, "Voxel radius (um)", positive=True)
+    capture = cfg.get("surface_capture_distance", cfg.get("surfaceCaptureDistance"))
+    if capture is not None:
+        if solver != "spatiocyte":
+            raise ValueError("Surface capture requires Spatiocyte")
+        distance = number(capture, "Surface capture distance (um)", positive=True)
+        if distance < 2 * voxel_radius(raw):
+            raise ValueError("Surface capture distance must be at least one voxel diameter")
     edges = cfg.get("edge_lengths", cfg.get("edgeLengths"))
     if edges is None:
         number(cfg.get("volume", 1), "Volume (um^3)", positive=True)
@@ -202,6 +209,8 @@ def validate_request(raw):
 
 
 def validate_frame(frame, raw, edges):
+    if frame.get("source_executor") not in (None, "native", "cpu", "threads", "cuda", "metal"):
+        raise ValueError("Invalid source frame executor")
     if frame.get("structure_sites", []) != raw.get("structure_sites", []):
         raise ValueError("Frame free surface sites have changed")
     if bool(frame.get("center_on_lattice")) != bool(raw.get("simulation", {}).get("center_on_lattice")):

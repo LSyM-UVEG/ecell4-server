@@ -3,6 +3,7 @@
 // No PBD forces, relaxation, hardware-winner arbitration or resampled conflicts.
 #include <stdint.h>
 #include <math.h>
+#include <float.h>
 #include <limits.h>
 #ifdef __CUDACC__
 #define RH __host__ __device__
@@ -22,7 +23,16 @@ struct State {
     int counts[MAX_SP],active[MAX_SP]; double next[MAX_SP];
 };
 using Ticket=unsigned long long;
-struct View { Model* m; State* s; Particle* p; int* owner; int* neighbors; Ticket* locks; Attempt* a; uint32_t* masks; int* active; const uint16_t* surface; };
+// Only models with order-zero channels allocate this additional calendar.
+// The superposition of constant-rate Poisson processes has a single next
+// arrival. Its channel is drawn at that arrival, in model order.
+struct SourceClock { uint64_t attempts,rejected; double due; };
+struct View {
+    Model* m; State* s; Particle* p; int* owner; int* neighbors;
+    Ticket* locks; Attempt* a; uint32_t* masks; int* active; const uint16_t* surface;
+    const int* contacts; int* partner; uint32_t capture_mask;
+    const int* sources; SourceClock* births; double source_rate;
+};
 
 // Philox4x32-10, Random123 algorithm; counter = event, attempt, draw block.
 // Logical identities, never CUDA lane / std::thread identity, address randomness.
@@ -128,13 +138,15 @@ RH inline void product(const View& v,int slot,int sp,int site,uint64_t id) {
     if(v.s->selected<0)++v.s->counts[sp];
 #endif
 }
-RH inline int empty_slot(const View& v) {
+RH inline int empty_slot(const View& v,bool dense=false) {
+    if(!dense){
 #ifdef __CUDA_ARCH__
-    const int hole=slot_by_rank(v,v.m->species,0);
-    if(hole>=0)return hole;
+        const int hole=slot_by_rank(v,v.m->species,0);
+        if(hole>=0)return hole;
 #else
-    for(int i=0;i<v.s->high;++i) if(v.p[i].species<0) return i;
+        for(int i=0;i<v.s->high;++i) if(v.p[i].species<0) return i;
 #endif
+    }
     if(v.s->high>=v.m->capacity){v.s->error=2;return -1;}
 #ifdef __CUDA_ARCH__
     const int i=v.s->high;
@@ -165,6 +177,91 @@ RH inline int bit_count(uint32_t x){
 #endif
 }
 
+// Independent counter domains for the arrival process and the marked event.
+// Rejected batches and extra observations never resample a pending arrival.
+RH inline void next_source(const View& v) {
+    if(v.source_rate==0){v.births->due=INFINITY;return;}
+    Random clock(v.s->seed,v.births->attempts,0xfffffffeu);
+    double u;
+    do { u=clock.uniform(); } while(u==0);
+    const double t=v.s->time;
+    const double due=t-log(1-u)/v.source_rate;
+    v.births->due=due>t?due:nextafter(t,DBL_MAX);
+}
+
+// Propose from the immutable support, never from a queue whose order depends
+// on GPU completion. Rejection and the fallback are both exactly uniform
+// over current vacancies. The rank scan guarantees progress near saturation.
+RH inline int vacant_site(const View& v,int loc,int free_sites,Random& rng) {
+    const int first=v.sources[loc],end=v.sources[loc+1];
+    for(int j=0;j<16;++j){
+        const int site=v.sources[first+rng.index(end-first)];
+        if(v.owner[site]==-loc-1)return site;
+    }
+    int rank=rng.index(free_sites);
+    for(int j=first;j<end;++j){
+        const int site=v.sources[j];
+        if(v.owner[site]==-loc-1 && !rank--)return site;
+    }
+    return -1;
+}
+
+RH inline int vacancy_count(const View& v,int loc) {
+    int n=v.sources[loc+1]-v.sources[loc];
+    for(int p=0;p<v.m->species;++p)
+        if(v.m->sp[p].location==loc)n-=v.s->counts[p];
+    return n;
+}
+
+// The controller is the sole writer between walks. Each row is a sequence
+// of [support, total needed, number of terms, (species, multiplicity)...].
+// The first pass is read-only so a failed multi-support batch is atomic.
+#ifdef __CUDACC__
+RH __noinline__ inline
+#else
+inline
+#endif
+void source_arrival(const View& v) {
+    auto& clock=*v.births;
+    Random rng(v.s->seed,clock.attempts,0xfffffffdu);
+    ++clock.attempts;
+    next_source(v);
+    const double choice=rng.uniform()*v.source_rate;
+    double acc=0;
+    int channel=-1;
+    for(int j=0;j<v.m->rules;++j){
+        const Rule& rule=v.m->rr[j];
+        if(rule.order || !rule.k)continue;
+        // Fall through to the last positive channel on upper-end rounding.
+        channel=j;
+        acc+=rule.k;
+        if(choice<acc)break;
+    }
+    if(channel<0){v.s->error=5;return;}
+    const int* offsets=v.sources+v.m->species+1;
+    const int* first=v.sources+offsets[channel],*end=v.sources+offsets[channel+1];
+    for(const int* group=first;group<end;group+=3+2*group[2]){
+        if(vacancy_count(v,group[0])<group[1]){++clock.rejected;return;}
+    }
+    int holes=v.s->high;
+    for(int p=0;p<v.m->species;++p)holes-=v.s->counts[p];
+    for(const int* group=first;group<end;group+=3+2*group[2]){
+        const int loc=group[0];
+        int available=vacancy_count(v,loc);
+        for(int j=0;j<group[2];++j){
+            const int sp=group[3+2*j],n=group[4+2*j];
+            for(int k=0;k<n;++k){
+                const int site=vacant_site(v,loc,available--,rng);
+                if(site<0){v.s->error=5;return;}
+                const int slot=empty_slot(v,holes==0);
+                if(slot<0)return;
+                if(holes)--holes;
+                product(v,slot,sp,site,(v.s->event<<32)|uint64_t(slot+1));
+            }
+        }
+    }
+    register_species(v);
+}
 RH inline void unimolecular(const View& v,const Rule& r,Random& rng) {
     if(!v.s->counts[r.a])return;
     int pick=rng.index(v.s->counts[r.a]),i=-1;
@@ -264,6 +361,13 @@ RH inline void prepare_attempt(const View& v,int i,Attempt& a) {
     // A partial observation still uses the original counter and draw.
     if(diffusion ? v.s->alpha<1 : (v.m->sp[v.s->selected].dimension==3||v.surface))
         a.draw=rng.uniform();
+    if(!diffusion && (v.capture_mask & (1u<<v.s->selected))) {
+        const int first=v.contacts[a.source], n=v.contacts[a.source+1]-first;
+        // The entire proposal is immutable across retries. A vacant contact
+        // site is just as likely to be selected as an occupied one.
+        v.partner[i]=n ? v.contacts[first+rng.index(n)] : a.source;
+        a.span=3;
+    }
 #ifdef __CUDA_ARCH__
     // A competing contact may change the partner on retry. Only the draw
     // and the upper bound across ALL potential partners are immutable.
@@ -279,8 +383,18 @@ RH inline void initialize_attempt(const View& v,int i) {
 RH inline int footprint(const View& v,int i,int d) {
     const Attempt& a=v.a[i];
     if(!d)return a.source;
+    if(a.span==3 && d==2)return v.partner[i];
     if(a.span==13)return v.neighbors[a.source*12+d-1];
     return d==1?a.target:v.neighbors[a.target*12+d-2];
+}
+RH inline bool try_reaction(const View& v,int i,int src,int dst,int a_sp,int b_sp,double draw){
+    double acc=0;
+    for(int j=0;j<v.m->rules;++j){const Rule& r=v.m->rr[j];
+        if(r.order!=2 || !((r.a==a_sp&&r.b==b_sp)||(r.a==b_sp&&r.b==a_sp)))continue;
+        acc+=r.probability*v.s->alpha;
+        if(acc>=draw){bimolecular(v,i,src,dst,r);return true;}
+    }
+    return false;
 }
 template<bool diffusion=false>
 RH inline void apply_attempt(const View& v,int i,const Attempt& a) {
@@ -295,6 +409,14 @@ RH inline void apply_attempt(const View& v,int i,const Attempt& a) {
         dst=candidates[rng.index(n)];
         draw=rng.uniform();
     }
+    if(!diffusion && a.span==3){
+        const int other=v.partner[i];
+        if(other!=src && v.owner[other]>=0){
+            // Separate Philox stream from the hop, recruitment and calendar.
+            Random reaction(v.s->seed,v.s->event,uint32_t(i)|0x40000000u);
+            if(try_reaction(v,i,src,other,v.s->selected,species_at(v,other),reaction.uniform()))return;
+        }
+    }
     if(src==dst)return;
     int a_sp=v.s->selected,b_sp=species_at(v,dst);
     if(b_sp==v.m->sp[a_sp].location){
@@ -302,12 +424,9 @@ RH inline void apply_attempt(const View& v,int i,const Attempt& a) {
         return;
     }
     if(diffusion)return;
-    double acc=0;
-    for(int j=0;j<v.m->rules;++j){const Rule& r=v.m->rr[j];
-        if(r.order!=2 || !((r.a==a_sp&&r.b==b_sp)||(r.a==b_sp&&r.b==a_sp)))continue;
-        acc+=r.probability*v.s->alpha;
-        if(acc>=draw){bimolecular(v,i,src,dst,r);return;}
-    }
+    if(a.span==3 && !v.m->sp[b_sp].structure &&
+            v.m->sp[b_sp].location==v.m->sp[a_sp].location)return;
+    try_reaction(v,i,src,dst,a_sp,b_sp,draw);
 }
 template<bool diffusion=false>
 RH inline void apply_attempt(const View& v,int i) {
@@ -330,6 +449,7 @@ struct CalendarHint {
 };
 // Controller executes on the CPU owner or GPU lane zero. Actual reaction
 // application remains on that executor; no event or neighbor round trips.
+template<bool sources=true>
 RH inline void select_event(const View& v,const double* cached_total=nullptr,
                             const CalendarHint* hint=nullptr,int* rejected=nullptr) {
     State& s=*v.s;const Model& m=*v.m;s.selected=-1;
@@ -346,6 +466,15 @@ RH inline void select_event(const View& v,const double* cached_total=nullptr,
         }
         const double total=cached_total?*cached_total:total_propensity(v);
         const double reaction=total>0?s.time-(hint?hint->log_survival:log(1-rng.uniform()))/total:INFINITY;
+        if(sources && v.births){
+            if(v.births->due==0)next_source(v);
+            const double due=v.births->due;
+            if(due<t && due<=s.end && due<=reaction){
+                s.time=due;
+                source_arrival(v);
+                return;
+            }
+        }
         if(reaction<t&&reaction<=s.end){
             // The prefetched clock used words 0 and 1 of this event. Replay
             // them only when we need the subsequent channel/particle draws.

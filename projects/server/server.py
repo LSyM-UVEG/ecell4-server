@@ -46,7 +46,7 @@ import ecell4_base
 import ecell4.prelude
 
 from parser import ECell4Parser
-from engine_startup import ENGINE_RELEASE, run_server, spatiocyte_executors
+from engine_startup import ENGINE_RELEASE, run_server, spatiocyte_executors, supports_resident_sources
 from validation import validate_request, UNITS
 from checkpoints import (checkpoint_root, job_directory, create_job, lock_job, set_job_status, read_latest,
                          decode_checkpoint, validate_checkpoint, require_exact_environment, has_exact_state, portable_checkpoint,
@@ -336,7 +336,10 @@ def engine_version():
         "release": ENGINE_RELEASE,
         "spatiocyte_executors": spatiocyte_executors(),
         "built_at": ENGINE_BUILT_AT,
-        "capabilities": ["progress-stream", "initial-frame", "units-v1", "frame-time-continuation", "resident-frame-v1", "rng-state-v1", "checkpoints-v1", "exact-checkpoints-v1", "cuda-checkpoints-v1", "live-results-v1", "spatial-regions-v1", "world-sampling-v1", "structure-sites-v1", "curved-filament-v1", "filament-path-v1", "saved-results-v1"],
+        "capabilities": ["progress-stream", "initial-frame", "units-v1", "frame-time-continuation", "resident-frame-v1", "rng-state-v1", "checkpoints-v1", "exact-checkpoints-v1", "cuda-checkpoints-v1", "live-results-v1", "spatial-regions-v1", "world-sampling-v1", "structure-sites-v1", "curved-filament-v1", "filament-path-v1", "saved-results-v1",
+                         "auto-frame-v1",
+                         *(["surface-capture-v1"] if hasattr(ecell4_base.spatiocyte.World, "set_surface_capture_distance") else []),
+                         *(["resident-sources-v1"] if supports_resident_sources() else [])],
         "ecell4": version("ecell4"),
         "ecell4_base": version("ecell4_base"),
         "h5py": version("h5py"),

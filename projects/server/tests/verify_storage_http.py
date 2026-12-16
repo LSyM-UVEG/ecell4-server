@@ -39,7 +39,10 @@ def verify(binary):
         assert invalid.returncode != 0 and b"absolute directory" in invalid.stderr
         with patch.dict(os.environ, env, clear=True):
             with running_engine(binary, ["--port", "0"], root, "storage") as url:
-                assert request(url, "/version")["release"] == "20261216-engine-version"
+                version = request(url, "/version")
+                assert version["release"] == "20261216-auto-frame"
+                assert "auto-frame-v1" in version["capabilities"]
+                assert "resident-sources-v1" in version["capabilities"]
                 assert Path(request(url, "/checkpoints")["directory"]) == data / "checkpoints"
                 model = payload("spatiocyte")
                 model["simulation"].update(checkpoints_enabled=True, checkpoint_interval=0.1,

@@ -26,6 +26,14 @@ __device__ inline void reserve(View v,unsigned round,int i,const Attempt& a){
         atomicMax(v.locks+a.target,key);
         return;
     }
+    if(a.span==3){
+        // A physical contact is a third read/write site, even when it
+        // was vacant at proposal time. Retries reuse its original index.
+        atomicMax(v.locks+a.source,key);
+        atomicMax(v.locks+a.target,key);
+        atomicMax(v.locks+v.partner[i],key);
+        return;
+    }
     // A mobile surface reads the source neighborhood (13 sites). A
     // possible recruitment also needs the target and its shell (14 sites).
     atomicMax(v.locks+a.source,key);
@@ -40,6 +48,10 @@ __device__ inline bool ready(View v,unsigned round,int i,const Attempt& a){
     if(diffusion || a.span==2){
         const Ticket src=v.locks[a.source],dst=v.locks[a.target];
         return src==key && dst==key;
+    }
+    if(a.span==3){
+        const Ticket src=v.locks[a.source],dst=v.locks[a.target],contact=v.locks[v.partner[i]];
+        return src==key && dst==key && contact==key;
     }
     bool owned=v.locks[a.source]==key;
     if(a.span==14)owned&=v.locks[a.target]==key;
@@ -131,6 +143,8 @@ __device__ inline void reject_run(View v,int lane,int rejected,double rate){
     const double hi=lo+v.m->rr[rejected].k;
     double limit=INFINITY;
     for(int i=0;i<v.m->species;++i)if(s.next[i]<limit)limit=s.next[i];
+    // A birth can change both propensities and vacant destinations.
+    if(v.births && v.births->due<limit)limit=v.births->due;
     for(;;){
         const uint64_t base=s.event;
         if(base>0xffffffffULL-32)return;
@@ -355,7 +369,7 @@ __device__ __forceinline__ void walk(View v,Group group,int rank,int width) {
             // grid barrier publishes retry writes before any new proposals.
             if(!threadIdx.x){
                 const double zero=0;
-                do{select_event(v,&zero);}
+                do{select_event<false>(v,&zero);}
                 while(!staged.done && (staged.selected<0 || !staged.counts[staged.selected]));
             }
             group.sync();

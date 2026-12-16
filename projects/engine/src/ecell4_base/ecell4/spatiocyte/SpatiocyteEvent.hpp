@@ -178,6 +178,11 @@ struct StepEvent : SpatiocyteEvent
         }
 #endif
         prepare_reactions_(alpha,shared_space);
+        const bool capture = Dimension == 2 && world_->extended_surface_capture() &&
+            world_->uses_surface_contacts(mpool_->species(), *model_);
+        const auto* contacts = capture ? &world_->surface_contacts() : nullptr;
+        auto support_revision = contacts ? lattice->support_revision() : 0;
+        auto contact_revision = topology_revision;
         bool prepared_valid = !prepared.empty();
         std::size_t prepared_index = 0;
         // A snapshot entry identifies a particle, not just an occupied site.
@@ -198,6 +203,54 @@ struct StepEvent : SpatiocyteEvent
                 continue;
             }
 
+            const auto encounter = [&](const Voxel& target) {
+                const auto previous_reactions = reactions_.size();
+                LatticeSpaceVectorImpl::WriteProbe writes;
+                const bool probe=prepared_valid;
+                if(probe) lattice->begin_write_probe(writes);
+                try { attempt_reaction_(info, target, alpha); }
+                catch(...) { if(probe) lattice->end_write_probe(); throw; }
+                if(probe) {
+                    lattice->end_write_probe();
+                    if(writes.overflow) prepared_valid=false;
+                    for(std::size_t i=0;prepared_valid && i<writes.count;++i) {
+                        const auto before=dimensions.find(writes.before[i].second);
+                        const auto after=dimensions.find(lattice->read_only_voxel_pool(writes.before[i].first));
+                        if(before==dimensions.end() || after==dimensions.end() || before->second!=after->second)
+                            prepared_valid=false;
+                    }
+                    if(lattice->neighbor_revision()!=topology_revision) prepared_valid=false;
+                }
+                if (reactions_.size() != previous_reactions)
+                    for (const auto& reactant : reactions_.back().second.reactants())
+                        if (reactant.pid != ParticleID()) consumed.insert(reactant.pid);
+                return reactions_.size() != previous_reactions;
+            };
+
+            if (contacts) {
+                if (support_revision != lattice->support_revision() ||
+                        contact_revision != lattice->neighbor_revision()) {
+                    contacts = &world_->surface_contacts();
+                    support_revision = lattice->support_revision();
+                    contact_revision = lattice->neighbor_revision();
+                }
+                // One proposal per walker and substep, independent of the
+                // diffusion direction. Never select only occupied sites:
+                // that would make the per-pair hazard depend on neighbours.
+                const auto first = (*contacts)[info.coordinate];
+                const auto stop = (*contacts)[info.coordinate + 1];
+                if (first < stop) {
+                    const auto pick = world_->rng()->uniform_int(first, stop - 1);
+                    const Voxel target(shared_space, (*contacts)[pick]);
+                    const auto other = target.get_voxel_pool();
+                    if (!other->is_structure() && other->location() == mpool_->location() &&
+                            encounter(target)) {
+                        ++idx;
+                        continue;
+                    }
+                }
+            }
+
             const Voxel neighbor =
                 (!volume_prepared.empty() && volume_prepared[row][0]>=0 &&
                     lattice->neighbor_revision()==topology_revision)
@@ -216,28 +269,12 @@ struct StepEvent : SpatiocyteEvent
                 if (world_->rng()->uniform(0, 1) <= alpha)
                     world_->move(voxel, neighbor, /*candidate=*/idx);
             }
-            else
+            else if (!contacts || neighbor.get_voxel_pool()->is_structure() ||
+                     neighbor.get_voxel_pool()->location() != mpool_->location())
             {
-                const auto previous_reactions = reactions_.size();
-                LatticeSpaceVectorImpl::WriteProbe writes;
-                const bool probe=prepared_valid;
-                if(probe) lattice->begin_write_probe(writes);
-                try { attempt_reaction_(info, neighbor, alpha); }
-                catch(...) { if(probe) lattice->end_write_probe(); throw; }
-                if(probe) {
-                    lattice->end_write_probe();
-                    if(writes.overflow) prepared_valid=false;
-                    for(std::size_t i=0;prepared_valid && i<writes.count;++i) {
-                        const auto before=dimensions.find(writes.before[i].second);
-                        const auto after=dimensions.find(lattice->read_only_voxel_pool(writes.before[i].first));
-                        if(before==dimensions.end() || after==dimensions.end() || before->second!=after->second)
-                            prepared_valid=false;
-                    }
-                    if(lattice->neighbor_revision()!=topology_revision) prepared_valid=false;
-                }
-                if (reactions_.size() != previous_reactions)
-                    for (const auto& reactant : reactions_.back().second.reactants())
-                        if (reactant.pid != ParticleID()) consumed.insert(reactant.pid);
+                // Never give a molecular surface pair a second trial when
+                // the one-hop diffusion proposal happens to hit it.
+                encounter(neighbor);
             }
 
             ++idx;

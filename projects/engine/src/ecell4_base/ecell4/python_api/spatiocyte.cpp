@@ -146,6 +146,14 @@ static inline void define_spatiocyte_world(py::module &m)
             )pbdoc")
         .def("new_voxel_structure", &SpatiocyteWorld::new_voxel_structure)
         .def("voxel_radius", &SpatiocyteWorld::voxel_radius)
+        .def("set_surface_capture_distance", &SpatiocyteWorld::set_surface_capture_distance,
+             py::arg("distance"), "Membrane encounter distance in world units. Zero selects native contact.")
+        .def("surface_capture_distance", &SpatiocyteWorld::surface_capture_distance)
+        .def("_surface_contacts", [](SpatiocyteWorld& w) {
+            const auto& table = w.surface_contacts();
+            return table.empty() ? py::bytes("") :
+                py::bytes(reinterpret_cast<const char*>(table.data()), table.size() * sizeof(table[0]));
+        })
         .def("size", &SpatiocyteWorld::size)
         .def("shape", &SpatiocyteWorld::shape)
         .def("bind_to", &SpatiocyteWorld::bind_to)
