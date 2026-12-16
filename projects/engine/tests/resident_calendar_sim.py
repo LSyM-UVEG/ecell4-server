@@ -35,6 +35,7 @@ def fixture(species, clocks, edges, rules, target=None, sites=128, alpha=None):
     for site, dest in edges.items():
         neighbors[site] = dest
     prepared = SimpleNamespace(model=m, names=[str(i) for i in range(32)], base=base,
+                               source_products=None, contacts=None,
                                neighbors=neighbors, fingerprint=hashlib.sha256(
                                    bytes(m)+base.tobytes()+neighbors.tobytes()).hexdigest())
     return prepared, particles, owner
