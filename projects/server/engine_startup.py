@@ -4,6 +4,7 @@ import argparse
 from datetime import datetime, timezone
 import errno
 from importlib.metadata import version
+import os
 from pathlib import Path
 import socket
 import sys
@@ -11,6 +12,16 @@ import sys
 DEFAULT_PORT = 62491
 FALLBACK_PORT = 8765
 PORT_UNAVAILABLE = {errno.EACCES, errno.EADDRINUSE, 10013, 10048}
+ENGINE_RELEASE = "20261216-engine-version"
+
+
+def spatiocyte_executors():
+    """Report packaged capabilities, independent of the solver chosen for a run."""
+    library = {"darwin": "liblsym_resident.dylib", "win32": "lsym_resident.dll"}.get(sys.platform, "liblsym_resident.so")
+    if not Path(os.environ.get("LSYM_RESIDENT_LIBRARY", Path(__file__).with_name(library))).is_file():
+        return ["native"]
+    gpu = "metal" if sys.platform == "darwin" else "cuda"
+    return ["auto", "cpu", "threads", gpu, "native"]
 
 
 def startup_banner():
@@ -32,8 +43,11 @@ def startup_banner():
     else:
         stamp = datetime.fromtimestamp(Path(__file__).stat().st_mtime, timezone.utc).isoformat(timespec="seconds")
         date_label = "Fuentes"
+    executors = spatiocyte_executors()
+    gpu = "Metal" if "metal" in executors else "CUDA" if "cuda" in executors else None
+    support = f" | Soporte GPU: {gpu}" if gpu else ""
     return (f"E-Cell4 {version('ecell4')} | Motor: {version('ecell4_base')} | "
-            f"{date_label}: {stamp} | Modo: {mode}")
+            f"Version: {ENGINE_RELEASE}{support} | {date_label}: {stamp} | Modo: {mode}")
 
 
 def port_number(value):

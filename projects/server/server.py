@@ -46,6 +46,7 @@ import ecell4_base
 import ecell4.prelude
 
 from parser import ECell4Parser
+from engine_startup import ENGINE_RELEASE, run_server, spatiocyte_executors
 from validation import validate_request, UNITS
 from checkpoints import (checkpoint_root, job_directory, create_job, lock_job, set_job_status, read_latest,
                          decode_checkpoint, validate_checkpoint, require_exact_environment, has_exact_state, portable_checkpoint,
@@ -331,12 +332,9 @@ def health():
 
 @app.get("/version")
 def engine_version():
-    gpu = "metal" if sys.platform == "darwin" else "cuda"
-    library = {"darwin": "liblsym_resident.dylib", "win32": "lsym_resident.dll"}.get(sys.platform, "liblsym_resident.so")
-    available = Path(os.environ.get("LSYM_RESIDENT_LIBRARY", Path(__file__).with_name(library))).is_file()
     return {
-        "release": "20261215-gpu-chains",
-        "spatiocyte_executors": ["auto", "cpu", "threads", gpu, "native"] if available else ["native"],
+        "release": ENGINE_RELEASE,
+        "spatiocyte_executors": spatiocyte_executors(),
         "built_at": ENGINE_BUILT_AT,
         "capabilities": ["progress-stream", "initial-frame", "units-v1", "frame-time-continuation", "resident-frame-v1", "rng-state-v1", "checkpoints-v1", "exact-checkpoints-v1", "cuda-checkpoints-v1", "live-results-v1", "spatial-regions-v1", "world-sampling-v1", "structure-sites-v1", "curved-filament-v1", "filament-path-v1", "saved-results-v1"],
         "ecell4": version("ecell4"),
@@ -499,5 +497,4 @@ def generate_script(request: SimulationRequest):
 if __name__ == "__main__":
     import multiprocessing
     multiprocessing.freeze_support()
-    from engine_startup import run_server
     sys.exit(run_server(app))

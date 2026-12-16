@@ -154,6 +154,18 @@ class StartupTests(unittest.TestCase):
 
 
 class BannerTests(unittest.TestCase):
+    def test_release_and_gpu_support_for_each_packaged_platform(self):
+        for platform, expected in (("darwin", "Metal"), ("linux", "CUDA"), ("win32", "CUDA")):
+            with self.subTest(platform=platform), patch.object(sys, "platform", platform), \
+                    patch.dict(sys.modules, {"ecell4_base": SimpleNamespace()}), \
+                    patch.object(engine_startup, "version", return_value="test"), \
+                    patch.object(engine_startup.Path, "is_file", return_value=True):
+                banner = engine_startup.startup_banner()
+                self.assertIn(f"Version: {engine_startup.ENGINE_RELEASE} | Soporte GPU: {expected}", banner)
+                self.assertIn(expected.lower(), engine_startup.spatiocyte_executors())
+                self.assertTrue(banner.endswith("Modo: canonico"))
+                self.assertEqual(len(banner.splitlines()), 1)
+
     def test_packaged_identity_uses_native_backend_and_build_date(self):
         for backend, label in (("canonical", "canonico"),
                                ("std-thread-surface-v1", "paralelo (CPU)"),
@@ -176,9 +188,11 @@ class BannerTests(unittest.TestCase):
         with patch.dict(sys.modules, {"ecell4_base": SimpleNamespace()}), \
                 patch.object(engine_startup, "version", return_value="test"), \
                 patch.object(sys, "frozen", False, create=True), \
+                patch.object(engine_startup.Path, "is_file", return_value=False), \
                 patch.object(engine_startup.Path, "stat", return_value=SimpleNamespace(st_mtime=0)):
             banner = engine_startup.startup_banner()
         self.assertIn("Fuentes: 1970-01-01T00:00:00+00:00", banner)
+        self.assertNotIn("Soporte GPU", banner)
         self.assertTrue(banner.endswith("Modo: canonico"), banner)
 
 

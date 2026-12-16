@@ -37,12 +37,15 @@ def verify(binary, mode):
         with running_engine(binary, ["--port", "0"], folder, "banner") as url:
             native = request(url, "/version")
             assert native["ecell4_base"] == identity["version"], native
+            gpu = "Metal" if sys.platform == "darwin" else "CUDA"
+            assert gpu.lower() in native["spatiocyte_executors"], native
             expected = (f"E-Cell4 {native['ecell4']} | Motor: {native['ecell4_base']} | "
+                        f"Version: {native['release']} | Soporte GPU: {gpu} | "
                         f"Compilado: {native['built_at']} | Modo: {mode}")
             first = (folder / "banner.log").read_text(encoding="utf-8").splitlines()[0]
             assert first == expected, (first, expected)
         return {"first_line": first, "identity": identity, "http_version": native,
-                "checks": ["first_console_line", "alternate_port_http_health", "native_identity", "build_date", "worker_output", "bootloader_extraction_in_build"]}
+                "checks": ["first_console_line", "release", "gpu_support", "alternate_port_http_health", "native_identity", "build_date", "worker_output", "bootloader_extraction_in_build"]}
 
 
 if __name__ == "__main__":
