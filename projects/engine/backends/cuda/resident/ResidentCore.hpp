@@ -231,6 +231,13 @@ RH inline void bimolecular(const View& v,int slot,int src,int dst,const Rule& ru
     if(s1!=location || out!=dst)clear(v,dst);
     product(v,slot,p,out,(v.s->event<<32)|uint64_t(slot+1));
 }
+#ifdef __CUDACC__
+// Per block, populated once per walk() launch, before the first barrier.
+__device__ __forceinline__ double* recruitment_ceiling() {
+    __shared__ double ceiling[MAX_SP];
+    return ceiling;
+}
+#endif
 // The CUDA volume specialization is dispatched only for rule-free models
 // with exclusively 3D walkers. Slots, identities and species stay fixed.
 template<bool diffusion=false>
@@ -257,6 +264,13 @@ RH inline void prepare_attempt(const View& v,int i,Attempt& a) {
     // A partial observation still uses the original counter and draw.
     if(diffusion ? v.s->alpha<1 : (v.m->sp[v.s->selected].dimension==3||v.surface))
         a.draw=rng.uniform();
+#ifdef __CUDA_ARCH__
+    // A competing contact may change the partner on retry. Only the draw
+    // and the upper bound across ALL potential partners are immutable.
+    // Keep the 14-site footprint for a tie or oversized partial step.
+    if(!diffusion && a.span==14 && v.s->alpha<=walker.alpha &&
+            a.draw>recruitment_ceiling()[v.s->selected])a.span=2;
+#endif
 }
 RH inline void initialize_attempt(const View& v,int i) {
     v.a[i].pending=0;

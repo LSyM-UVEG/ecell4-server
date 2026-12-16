@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 
 VERSION='resident-experimental-v1'
-IMPLEMENTATION='resident-experimental-v1-opt11'
+IMPLEMENTATION='resident-experimental-v1-opt12'
 I=C.c_int; D=C.c_double; U=C.c_uint64
 class Species(C.Structure):
     _fields_=[('location',I),('dimension',I),('structure',I),('pad',I),('dt',D),('alpha',D)]

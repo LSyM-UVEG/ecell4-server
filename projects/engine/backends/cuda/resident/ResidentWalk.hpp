@@ -289,6 +289,20 @@ __device__ __forceinline__ void volume_chains(View v,Group group,int rank,int wi
 template<bool localSteps=false,bool grid=false,bool diffusion=false,class Group>
 __device__ __forceinline__ void walk(View v,Group group,int rank,int width) {
     static_assert(!diffusion || (grid && !localSteps),"Pure diffusion uses the cooperative calendar");
+    // Each real cumulative threshold is a subsequence of this sum of
+    // non-negative terms in rule order, at the same or a smaller alpha.
+    // Preserve the arithmetic of apply_attempt (--fmad=false). Overestimates
+    // cost extra reservations only. Source and target always stay locked.
+    if(!diffusion && threadIdx.x<v.m->species && v.m->sp[threadIdx.x].recruits){
+        const int walker=threadIdx.x;
+        double ceiling=0;
+        for(int r=0;r<v.m->rules;++r) {
+            const Rule& rule=v.m->rr[r];
+            if(rule.order==2 && (rule.a==walker || rule.b==walker))
+                ceiling+=rule.probability*v.m->sp[walker].alpha;
+        }
+        recruitment_ceiling()[walker]=ceiling;
+    }
     int* sizes=v.active+2*v.m->capacity;
     unsigned round=unsigned(v.locks[v.m->sites]);
     const int groups=groups_for(v.s->high);
